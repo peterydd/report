@@ -112,8 +112,19 @@ func SetAttach(name, contentType string, withFile bool) *Attach {
 // SendMail实现Mail接口，提供SMTP邮件发送功能。
 type SendMail struct {
 	*smtpConf
-	mu   sync.Mutex
-	auth smtp.Auth // SMTP authentication credentials / SMTP认证信息
+	mu            sync.Mutex
+	auth          smtp.Auth // SMTP authentication credentials / SMTP认证信息
+	newSMTPClient func(net.Conn, string) (smtpSession, error)
+}
+
+type smtpSession interface {
+	StartTLS(*tls.Config) error
+	Auth(smtp.Auth) error
+	Mail(string) error
+	Rcpt(string) error
+	Data() (io.WriteCloser, error)
+	Quit() error
+	Close() error
 }
 
 // NewSendMail creates a new SendMail instance with the specified configuration.
@@ -122,7 +133,7 @@ func NewSendMail(host, port, username, password string, insecureSkipVerify bool,
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
-	return &SendMail{
+	sm := &SendMail{
 		smtpConf: &smtpConf{
 			host:               host,
 			port:               port,
@@ -132,6 +143,10 @@ func NewSendMail(host, port, username, password string, insecureSkipVerify bool,
 			timeout:            timeout,
 		},
 	}
+	sm.newSMTPClient = func(conn net.Conn, host string) (smtpSession, error) {
+		return smtp.NewClient(conn, host)
+	}
+	return sm
 }
 
 // Auth performs SMTP authentication using PLAIN mechanism.
@@ -202,7 +217,7 @@ func (sm *SendMail) SendContext(ctx context.Context, m *Message) error {
 		_ = conn.SetDeadline(time.Now())
 	})
 	defer stopCancellation()
-	c, err := smtp.NewClient(conn, sm.host)
+	c, err := sm.newSMTPClient(conn, sm.host)
 	if err != nil {
 		conn.Close()
 		return smtpContextError(transactionCtx, "failed to create SMTP client", err)
@@ -258,7 +273,10 @@ func (sm *SendMail) SendContext(ctx context.Context, m *Message) error {
 	// Send QUIT command and close connection / 发送QUIT命令并关闭连接
 	err = c.Quit()
 	if err != nil {
-		return smtpContextError(transactionCtx, "failed to close SMTP connection", err)
+		// A successful DATA close means the SMTP server accepted the message.
+		// A failed QUIT must not turn delivery into a reported failure, or a
+		// caller retry could send the same message twice.
+		log.Printf("SMTP accepted the message, but closing the connection failed: %v", err)
 	}
 
 	return nil

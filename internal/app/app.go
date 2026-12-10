@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
@@ -73,8 +74,9 @@ func retryDatabaseCall[T any](ctx context.Context, policy databaseRetryPolicy, o
 		if attempt == policy.maxAttempts || !retryable(err) {
 			return zero, fmt.Errorf("database %s failed after %d attempt(s): %w", operation, attempt, err)
 		}
-		log.Printf("database %s failed transiently (attempt %d/%d): %v; retrying in %s", operation, attempt, policy.maxAttempts, err, delay)
-		timer := time.NewTimer(delay)
+		retryDelay := jitteredRetryDelay(delay)
+		log.Printf("database %s failed transiently (attempt %d/%d): %v; retrying in %s", operation, attempt, policy.maxAttempts, err, retryDelay)
+		timer := time.NewTimer(retryDelay)
 		select {
 		case <-ctx.Done():
 			if !timer.Stop() {
@@ -95,6 +97,20 @@ func retryDatabaseCall[T any](ctx context.Context, policy databaseRetryPolicy, o
 		}
 	}
 	return zero, fmt.Errorf("database %s failed without an error", operation)
+}
+
+// jitteredRetryDelay returns a randomized delay between half and all of the
+// exponential backoff interval to spread concurrent retries over time.
+func jitteredRetryDelay(delay time.Duration) time.Duration {
+	if delay <= 0 {
+		return 0
+	}
+	if delay == time.Nanosecond {
+		return delay
+	}
+	minimum := delay / 2
+	span := int64(delay-minimum) + 1
+	return minimum + time.Duration(rand.Int64N(span))
 }
 
 // parseDuration parses a duration string, returning default value if empty or invalid.

@@ -183,3 +183,25 @@ func TestAppDatabaseRetryStopsOnContextCancellation(t *testing.T) {
 		t.Fatalf("call count = %d; want 1", got)
 	}
 }
+
+func TestJitteredRetryDelayStaysWithinHalfAndFullBackoff(t *testing.T) {
+	base := 123456789 * time.Nanosecond
+	minimum := base / 2
+	for range 1000 {
+		got := jitteredRetryDelay(base)
+		if got < minimum || got > base {
+			t.Fatalf("jitteredRetryDelay(%s) = %s; want between %s and %s", base, got, minimum, base)
+		}
+	}
+}
+
+func TestJitteredRetryDelayHandlesNonPositiveValues(t *testing.T) {
+	for _, delay := range []time.Duration{0, -time.Second} {
+		if got := jitteredRetryDelay(delay); got != 0 {
+			t.Errorf("jitteredRetryDelay(%s) = %s; want 0", delay, got)
+		}
+	}
+	if got := jitteredRetryDelay(time.Nanosecond); got != time.Nanosecond {
+		t.Errorf("jitteredRetryDelay(1ns) = %s; want 1ns", got)
+	}
+}

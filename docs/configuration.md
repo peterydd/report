@@ -37,7 +37,7 @@ reports:  [ ... ]     # 必填，至少 1 个
 | `maxIdleConns` | int | ❌ | 5  | 连接池最大空闲数 |
 | `connMaxLifetime` | string (duration) | ❌ | `3m` | 连接最长存活时间 |
 | `retryMaxAttempts` | int | ❌ | `1` | 暂时性连接/查询错误的总尝试次数，含首次，范围 `0`–`10`；省略、设为 `0` 或 `1` 时不重试 |
-| `retryInitialDelay` | string (duration) | ❌ | `250ms` | 首次重试等待时间，后续指数退避 |
+| `retryInitialDelay` | string (duration) | ❌ | `250ms` | 首次重试等待时间，后续指数退避；每次等待随机取退避值的 50%–100% |
 | `retryMaxDelay` | string (duration) | ❌ | `2s` | 重试等待上限，须不小于初始等待时间 |
 
 只对可识别的网络、连接、死锁和锁等待超时错误重试。Context 取消会立即停止等待。流式查询在已经向工作表写入任意数据后不会重试，以免重复行。

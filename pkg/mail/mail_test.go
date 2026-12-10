@@ -3,13 +3,17 @@ package mail
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"errors"
 	"io"
 	"mime"
 	"mime/multipart"
+	"net"
 	stdmail "net/mail"
+	"net/smtp"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -247,6 +251,67 @@ func TestSendContextRejectsCanceledContext(t *testing.T) {
 	message := SetMessage("from@example.com", []string{"to@example.com"}, nil, nil, "subject", "body", "text/plain", nil)
 	if err := sm.SendContext(ctx, message); !errors.Is(err, context.Canceled) {
 		t.Fatalf("SendContext() error = %v; want context.Canceled", err)
+	}
+}
+
+type failingQuitSMTPClient struct {
+	quitErr    error
+	quitCalled bool
+	conn       net.Conn
+}
+
+func (c *failingQuitSMTPClient) StartTLS(*tls.Config) error { return nil }
+func (c *failingQuitSMTPClient) Auth(smtp.Auth) error       { return nil }
+func (c *failingQuitSMTPClient) Mail(string) error          { return nil }
+func (c *failingQuitSMTPClient) Rcpt(string) error          { return nil }
+func (c *failingQuitSMTPClient) Data() (io.WriteCloser, error) {
+	return smtpTestDataWriter{Writer: io.Discard}, nil
+}
+func (c *failingQuitSMTPClient) Quit() error {
+	c.quitCalled = true
+	return c.quitErr
+}
+func (c *failingQuitSMTPClient) Close() error { return c.conn.Close() }
+
+type smtpTestDataWriter struct{ io.Writer }
+
+func (smtpTestDataWriter) Close() error { return nil }
+
+func TestSendContextTreatsQuitFailureAsAcceptedMessage(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer listener.Close()
+	address := listener.Addr().(*net.TCPAddr)
+	serverConn := make(chan net.Conn, 1)
+	go func() {
+		conn, acceptErr := listener.Accept()
+		if acceptErr == nil {
+			serverConn <- conn
+		}
+	}()
+
+	quitErr := errors.New("simulated connection loss after DATA acceptance")
+	mockClient := &failingQuitSMTPClient{quitErr: quitErr}
+	sender := NewSendMail("127.0.0.1", strconv.Itoa(address.Port), "user", "password", false, time.Second)
+	sender.newSMTPClient = func(conn net.Conn, _ string) (smtpSession, error) {
+		mockClient.conn = conn
+		return mockClient, nil
+	}
+	message := SetMessage("from@example.com", []string{"to@example.com"}, nil, nil, "subject", "body", "text/plain", nil)
+
+	if err := sender.SendContext(context.Background(), message); err != nil {
+		t.Fatalf("SendContext() error = %v; want nil after accepted DATA", err)
+	}
+	if !mockClient.quitCalled {
+		t.Fatal("SMTP QUIT was not called")
+	}
+	select {
+	case conn := <-serverConn:
+		_ = conn.Close()
+	case <-time.After(time.Second):
+		t.Fatal("SMTP client did not connect to the test server")
 	}
 }
 
