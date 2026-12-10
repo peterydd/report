@@ -1,6 +1,6 @@
 # 架构文档
 
-> 适用版本：v1.0.x  
+> 适用版本：v1.1.x
 > 配套阅读：[配置参考](configuration.md) · [开发指南](development.md) · [运维指南](operations.md)
 
 ## 1. 设计目标
@@ -9,7 +9,7 @@
 |------|------|------|
 | 单进程内多报表顺序执行 | ✅ | 通过 `Reports` 切片 |
 | 单报表内多 Sheet 并发查询 | ✅ | 受 `maxConcurrentSheets=8` 信号量约束 |
-| 百万行低内存 | ✅ | `pkg/db.QueryStream` + `pkg/excel.SetSheetStream` |
+| 大结果集低内存 | ✅ | 临时文件暂存 + `excelize.StreamWriter`；需要足够临时磁盘 |
 | 配置零停机生效 | ✅ | viper `WatchConfig` + `OnConfigChange` |
 | 单二进制、可容器化 | ✅ | 33MB 静态二进制；多阶段 Dockerfile |
 | 可测试 | ✅ | `db.MockDB` / `mail.MockMail` 覆盖所有边界 |
@@ -110,18 +110,17 @@ for s := range sheetChan { sts = append(sts, s) } // 收集
 要点：
 - **信号量**（channel buffer）控制并发上限为 8，避免耗尽 `maxOpenConns`
 - **收集者单 goroutine** 通过 `close(sheetChan)` 与所有 worker 解耦，无需额外协调
-- 单 sheet 失败仅 `log.Printf` 并丢弃，不会中断整个报表
+- Sheet 失败会记录并允许其他 Sheet 继续；错误最终汇总返回，便于调度器标记失败
 
-### 3.3 流式查询 → 流式写 Sheet
+### 3.3 流式查询 → 磁盘暂存 → Excel 流式写入
 
 ```go
 err := db.QueryStream(sql, func(row []interface{}) error {
-    streamSheet.AddRow(row)  // 追加到内部 [][]interface{}
-    return nil
+    return streamSheet.AppendRow(row) // 写入临时 gob 文件，不累积整张表
 }, batchSize)
 ```
 
-> 未来优化：在 `excelize.StreamWriter` 上直接写入，内存占用可降至每行 O(1)。当前实现仍把数据驻留在 `Sheet.data`，参见 [ROADMAP v1.1](../ROADMAP.md)。
+生成工作簿时，`excelize.StreamWriter` 从暂存文件逐行读取；内存随单行大小增长，临时磁盘用量随数据量增长。运行环境需要允许写入系统临时目录。
 
 ## 4. 数据结构
 
@@ -153,8 +152,8 @@ Config
 
 | 字段 | 作用 |
 |------|------|
-| `data [][]interface{}` | 完整数据或流式累积 |
-| `batchSize int` | 流式批次大小（仅记录，不影响 excelize） |
+| `data [][]interface{}` | 普通模式的完整结果 |
+| `spoolPath string` | 流式模式的临时行数据文件 |
 | `enableStream bool` | 标记 |
 | `rowCount int` | 流式下只增不重复计算 |
 
@@ -225,7 +224,6 @@ type App struct {
 | 限制 | 影响 | 计划 |
 |------|------|------|
 | 邮件发送阻塞主流程 | 大量小报表串行 | v1.1 worker pool |
-| 流式 Sheet 数据仍驻内存 | 极大数据量（>10M 行）仍可能 OOM | v1.1 切到 `excelize.StreamWriter` |
 | 无重试 | 网络抖动即失败 | v1.1 |
 | 仅 SMTP 25/465/587 | 其他传输方式不支持 | 长期 |
 | 无审计/监控指标 | 难以追责 | v1.2 |

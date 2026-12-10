@@ -19,17 +19,22 @@ Features / 功能特性:
 package mail
 
 import (
-	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"log"
 	"mime"
+	"mime/multipart"
 	"net"
 	"net/smtp"
+	"net/textproto"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -42,6 +47,8 @@ type Mail interface {
 	// Send sends an email message.
 	// 发送邮件消息。
 	Send(m *Message) error
+	// SendContext sends an email with cancellation support.
+	SendContext(ctx context.Context, m *Message) error
 }
 
 // smtpConf holds SMTP connection configuration.
@@ -52,7 +59,7 @@ type smtpConf struct {
 	username           string        // Authentication username / 认证用户名
 	password           string        // Authentication password / 认证密码
 	insecureSkipVerify bool          // Skip TLS certificate verification / 跳过TLS证书验证
-	timeout            time.Duration // Connection timeout / 连接超时时间
+	timeout            time.Duration // Complete SMTP transaction timeout / SMTP 全流程超时时间
 }
 
 // Message represents an email message with recipients, content, and optional attachments.
@@ -105,13 +112,14 @@ func SetAttach(name, contentType string, withFile bool) *Attach {
 // SendMail实现Mail接口，提供SMTP邮件发送功能。
 type SendMail struct {
 	*smtpConf
+	mu   sync.Mutex
 	auth smtp.Auth // SMTP authentication credentials / SMTP认证信息
 }
 
 // NewSendMail creates a new SendMail instance with the specified configuration.
 // 创建SendMail实例。
 func NewSendMail(host, port, username, password string, insecureSkipVerify bool, timeout time.Duration) *SendMail {
-	if timeout == 0 {
+	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
 	return &SendMail{
@@ -129,6 +137,8 @@ func NewSendMail(host, port, username, password string, insecureSkipVerify bool,
 // Auth performs SMTP authentication using PLAIN mechanism.
 // 使用PLAIN机制执行SMTP认证。
 func (sm *SendMail) Auth() {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
 	if sm.insecureSkipVerify {
 		log.Printf("WARNING: smtp.InsecureSkipVerify=true; TLS certificate verification is disabled (MITM risk).")
 	}
@@ -138,69 +148,64 @@ func (sm *SendMail) Auth() {
 // Send sends an email message with the specified recipients and content.
 // 发送邮件消息。
 func (sm *SendMail) Send(m *Message) error {
-	sm.Auth()
+	return sm.SendContext(context.Background(), m)
+}
 
-	// Build MIME headers / 构建MIME头部
-	buffer := bytes.NewBuffer(nil)
-	boundary := "GoBoundary"
-	Header := make(map[string]string)
-	Header["From"] = m.from
-	Header["To"] = strings.Join(m.to, ",")
-	Header["Cc"] = strings.Join(m.cc, ",")
-	Header["Bcc"] = strings.Join(m.bcc, ",")
-	Header["Subject"] = mime.QEncoding.Encode("UTF-8", m.subject)
-	Header["Content-Type"] = "multipart/mixed;boundary=" + boundary
-	Header["Mime-Version"] = "1.0"
-	Header["Date"] = time.Now().String()
-	// Sanitise every header value to strip CR/LF that would let a
-	// malicious config inject extra SMTP commands.
-	sanitizeHeaders(Header)
-	writeHeader(buffer, Header)
-
-	// Write email body / 写入邮件正文
-	bodyBuilder := strings.Builder{}
-	bodyBuilder.WriteString("\r\n--")
-	bodyBuilder.WriteString(boundary)
-	bodyBuilder.WriteString("\r\nContent-Type:")
-	bodyBuilder.WriteString(sanitizeHeaderValue(m.contentType))
-	bodyBuilder.WriteString("\r\n\r\n")
-	bodyBuilder.WriteString(m.body)
-	bodyBuilder.WriteString("\r\n")
-	buffer.WriteString(bodyBuilder.String())
-
-	// Add attachment if present / 添加附件
-	if m.attachment.withFile {
-		attachmentBuilder := strings.Builder{}
-		attachmentBuilder.WriteString("\r\n--")
-		attachmentBuilder.WriteString(boundary)
-		attachmentBuilder.WriteString("\r\nContent-Transfer-Encoding:base64\r\n")
-		attachmentBuilder.WriteString("Content-Disposition:attachment\r\n")
-		attachmentBuilder.WriteString("Content-Type:")
-		attachmentBuilder.WriteString(m.attachment.contentType)
-		attachmentBuilder.WriteString(";name=\"")
-		attachmentBuilder.WriteString(mime.BEncoding.Encode("UTF-8", filepath.Base(m.attachment.name)))
-		attachmentBuilder.WriteString("\"\r\n")
-		buffer.WriteString(attachmentBuilder.String())
-		if err := writeFile(buffer, m.attachment.name); err != nil {
-			return fmt.Errorf("failed to read attachment: %w", err)
-		}
+// SendContext sends an email while honoring caller cancellation and timeout.
+func (sm *SendMail) SendContext(ctx context.Context, m *Message) error {
+	if ctx == nil {
+		ctx = context.Background()
 	}
+	if m == nil {
+		return fmt.Errorf("message is required")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	transactionCtx, cancel := context.WithTimeout(ctx, sm.timeout)
+	defer cancel()
+	sm.Auth()
+	sm.mu.Lock()
+	auth := sm.auth
+	sm.mu.Unlock()
 
-	// End of MIME message / MIME消息结束
-	buffer.WriteString("\r\n--" + boundary + "--")
+	// Open the attachment before connecting so a local filesystem error does
+	// not leave an SMTP transaction half-written. Contents are streamed later.
+	var attachment *os.File
+	if m.attachment != nil && m.attachment.withFile {
+		var err error
+		attachment, err = os.Open(m.attachment.name)
+		if err != nil {
+			return fmt.Errorf("failed to open attachment: %w", err)
+		}
+		defer attachment.Close()
+	}
 
 	// Build recipient list / 构建收件人列表
 	rcpt := buildRecipients(m.to, m.cc, m.bcc)
+	if len(rcpt) == 0 {
+		return fmt.Errorf("at least one recipient is required")
+	}
 
 	// Connect to SMTP server with TLS / 使用TLS连接到SMTP服务器
-	conn, err := net.DialTimeout("tcp", sm.host+":"+sm.port, sm.timeout)
+	dialer := &net.Dialer{}
+	conn, err := dialer.DialContext(transactionCtx, "tcp", net.JoinHostPort(sm.host, sm.port))
 	if err != nil {
-		return fmt.Errorf("failed to connect to SMTP server: %w", err)
+		return smtpContextError(transactionCtx, "failed to connect to SMTP server", err)
 	}
+	deadline, _ := transactionCtx.Deadline()
+	if err := conn.SetDeadline(deadline); err != nil {
+		_ = conn.Close()
+		return fmt.Errorf("failed to set SMTP deadline: %w", err)
+	}
+	stopCancellation := context.AfterFunc(transactionCtx, func() {
+		_ = conn.SetDeadline(time.Now())
+	})
+	defer stopCancellation()
 	c, err := smtp.NewClient(conn, sm.host)
 	if err != nil {
 		conn.Close()
-		return fmt.Errorf("failed to create SMTP client: %w", err)
+		return smtpContextError(transactionCtx, "failed to create SMTP client", err)
 	}
 	defer c.Close()
 
@@ -216,47 +221,183 @@ func (sm *SendMail) Send(m *Message) error {
 		MinVersion: tls.VersionTLS12,
 	}
 	if err = c.StartTLS(tlsConfig); err != nil {
-		return fmt.Errorf("failed to start TLS: %w", err)
+		return smtpContextError(transactionCtx, "failed to start TLS", err)
 	}
 
 	// Authenticate with SMTP server / SMTP服务器认证
-	if err = c.Auth(sm.auth); err != nil {
-		return fmt.Errorf("SMTP authentication failed: %w", err)
+	if err = c.Auth(auth); err != nil {
+		return smtpContextError(transactionCtx, "SMTP authentication failed", err)
 	}
 
 	// Set sender / 设置发件人
 	if err = c.Mail(m.from); err != nil {
-		return fmt.Errorf("failed to set sender: %w", err)
+		return smtpContextError(transactionCtx, "failed to set sender", err)
 	}
 
 	// Add recipients / 添加收件人
 	for _, addr := range rcpt {
 		if err = c.Rcpt(addr); err != nil {
-			return fmt.Errorf("failed to set recipient %s: %w", addr, err)
+			return smtpContextError(transactionCtx, "failed to set recipient "+addr, err)
 		}
 	}
 
 	// Send email body / 发送邮件内容
 	wc, err := c.Data()
 	if err != nil {
-		return fmt.Errorf("failed to open data writer: %w", err)
+		return smtpContextError(transactionCtx, "failed to open data writer", err)
 	}
-	_, err = buffer.WriteTo(wc)
-	if err != nil {
-		return fmt.Errorf("failed to write email body: %w", err)
+	if err := writeMIMEMessage(wc, m, attachment); err != nil {
+		_ = wc.Close()
+		return smtpContextError(transactionCtx, "failed to write email body", err)
 	}
 	err = wc.Close()
 	if err != nil {
-		return fmt.Errorf("failed to close data writer: %w", err)
+		return smtpContextError(transactionCtx, "failed to close data writer", err)
 	}
 
 	// Send QUIT command and close connection / 发送QUIT命令并关闭连接
 	err = c.Quit()
 	if err != nil {
-		return fmt.Errorf("failed to close SMTP connection: %w", err)
+		return smtpContextError(transactionCtx, "failed to close SMTP connection", err)
 	}
 
 	return nil
+}
+
+func smtpContextError(ctx context.Context, action string, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return fmt.Errorf("%s: %w", action, ctxErr)
+	}
+	return fmt.Errorf("%s: %w", action, err)
+}
+
+// writeMIMEMessage writes a complete MIME message directly to w. Attachment
+// bytes are base64-encoded as they are read, keeping memory usage bounded.
+func writeMIMEMessage(w io.Writer, m *Message, attachment io.Reader) error {
+	if m == nil {
+		return fmt.Errorf("message is required")
+	}
+
+	multipartWriter := multipart.NewWriter(w)
+	contentType := mime.FormatMediaType("multipart/mixed", map[string]string{
+		"boundary": multipartWriter.Boundary(),
+	})
+	headers := map[string]string{
+		"From":         m.from,
+		"To":           strings.Join(m.to, ","),
+		"Cc":           strings.Join(m.cc, ","),
+		"Subject":      mime.QEncoding.Encode("UTF-8", m.subject),
+		"Content-Type": contentType,
+		"Mime-Version": "1.0",
+		"Date":         time.Now().Format(time.RFC1123Z),
+	}
+	sanitizeHeaders(headers)
+	if err := writeHeader(w, headers); err != nil {
+		return err
+	}
+
+	bodyType := sanitizeHeaderValue(m.contentType)
+	if bodyType == "" {
+		bodyType = "text/plain; charset=utf-8"
+	}
+	bodyHeader := make(textproto.MIMEHeader)
+	bodyHeader.Set("Content-Type", bodyType)
+	bodyPart, err := multipartWriter.CreatePart(bodyHeader)
+	if err != nil {
+		return fmt.Errorf("create message body: %w", err)
+	}
+	if _, err := io.WriteString(bodyPart, m.body); err != nil {
+		return fmt.Errorf("write message body: %w", err)
+	}
+
+	if m.attachment != nil && m.attachment.withFile {
+		if attachment == nil {
+			return fmt.Errorf("attachment reader is required")
+		}
+		if err := writeAttachmentPart(multipartWriter, m.attachment, attachment); err != nil {
+			return err
+		}
+	}
+
+	if err := multipartWriter.Close(); err != nil {
+		return fmt.Errorf("close MIME message: %w", err)
+	}
+	return nil
+}
+
+func writeAttachmentPart(w *multipart.Writer, attachment *Attach, source io.Reader) error {
+	filename := filepath.Base(attachment.name)
+	contentType := sanitizeHeaderValue(attachment.contentType)
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+
+	header := make(textproto.MIMEHeader)
+	header.Set("Content-Type", mime.FormatMediaType(contentType, map[string]string{"name": filename}))
+	header.Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": filename}))
+	header.Set("Content-Transfer-Encoding", "base64")
+	part, err := w.CreatePart(header)
+	if err != nil {
+		return fmt.Errorf("create attachment part: %w", err)
+	}
+
+	lineWriter := &mimeBase64Writer{writer: part, width: 76}
+	encoder := base64.NewEncoder(base64.StdEncoding, lineWriter)
+	if _, err := io.Copy(encoder, source); err != nil {
+		_ = encoder.Close()
+		return fmt.Errorf("encode attachment: %w", err)
+	}
+	if err := encoder.Close(); err != nil {
+		return fmt.Errorf("finish attachment encoding: %w", err)
+	}
+	if err := lineWriter.Close(); err != nil {
+		return fmt.Errorf("finish attachment line: %w", err)
+	}
+	return nil
+}
+
+// mimeBase64Writer wraps encoded base64 output at 76 characters without
+// buffering the complete attachment.
+type mimeBase64Writer struct {
+	writer io.Writer
+	width  int
+	column int
+}
+
+func (w *mimeBase64Writer) Write(p []byte) (int, error) {
+	total := 0
+	for len(p) > 0 {
+		if w.column == w.width {
+			if _, err := io.WriteString(w.writer, "\r\n"); err != nil {
+				return total, err
+			}
+			w.column = 0
+		}
+		remaining := w.width - w.column
+		if remaining > len(p) {
+			remaining = len(p)
+		}
+		n, err := w.writer.Write(p[:remaining])
+		total += n
+		w.column += n
+		p = p[n:]
+		if err != nil {
+			return total, err
+		}
+		if n != remaining {
+			return total, io.ErrShortWrite
+		}
+	}
+	return total, nil
+}
+
+func (w *mimeBase64Writer) Close() error {
+	if w.column == 0 {
+		return nil
+	}
+	_, err := io.WriteString(w.writer, "\r\n")
+	w.column = 0
+	return err
 }
 
 // sanitizeHeaderValue strips CR/LF characters from a single header
@@ -294,35 +435,21 @@ func buildRecipients(to, cc, bcc []string) []string {
 	return recipients
 }
 
-// writeHeader writes MIME header fields to the buffer.
-// 将MIME头部字段写入缓冲区。
-func writeHeader(buffer *bytes.Buffer, Header map[string]string) {
-	headerBuilder := strings.Builder{}
-	for key, value := range Header {
-		headerBuilder.WriteString(key)
-		headerBuilder.WriteString(":")
-		headerBuilder.WriteString(value)
-		headerBuilder.WriteString("\r\n")
+// writeHeader writes MIME header fields to the writer.
+// 将MIME头部字段写入 writer。
+func writeHeader(w io.Writer, header map[string]string) error {
+	keys := make([]string, 0, len(header))
+	for key := range header {
+		keys = append(keys, key)
 	}
-	headerBuilder.WriteString("\r\n")
-	buffer.WriteString(headerBuilder.String())
-}
-
-// writeFile reads a file and writes its base64-encoded content to the buffer.
-// 读取文件并将其base64编码的内容写入缓冲区。
-func writeFile(buffer *bytes.Buffer, fileName string) error {
-	file, err := os.ReadFile(fileName)
-	if err != nil {
-		return err
-	}
-	payload := make([]byte, base64.StdEncoding.EncodedLen(len(file)))
-	base64.StdEncoding.Encode(payload, file)
-	buffer.WriteString("\r\n")
-	for index, line := 0, len(payload); index < line; index++ {
-		buffer.WriteByte(payload[index])
-		if (index+1)%76 == 0 {
-			buffer.WriteString("\r\n")
+	sort.Strings(keys)
+	for _, key := range keys {
+		if _, err := fmt.Fprintf(w, "%s: %s\r\n", key, header[key]); err != nil {
+			return fmt.Errorf("write message header %s: %w", key, err)
 		}
+	}
+	if _, err := io.WriteString(w, "\r\n"); err != nil {
+		return fmt.Errorf("finish message headers: %w", err)
 	}
 	return nil
 }

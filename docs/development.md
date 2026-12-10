@@ -324,9 +324,9 @@ tcpdump -i lo -w smtp.pcap port 587
 |------|----------|----------|
 | `failed to read configuration file` | 路径找不到 | `ls configs/` / `echo $PWD` |
 | `unsupported database driver` | `driver` 拼写错 | 见 `db.ParseDBType` 支持值 |
-| Sheet 失败但 Run 仍返回 nil | 故意行为 | 检查日志，错误被记录但被吞 |
+| Sheet 失败但其他 Sheet 仍发送 | 允许部分结果继续生成 | 检查 `Run()` 返回的聚合错误和失败 Sheet 日志 |
 | Excel 打开后表头变 `#NAME?` | 公式兼容性 | 把 `SUM(...)` 改为值聚合（v1.1） |
-| 邮件主题乱码 | 主题含中文未编码 | 当前已 B 编码文件名；如有问题查 RFC 2047 |
+| 邮件主题乱码 | 主题含中文未编码 | 当前主题已按 RFC 2047 编码；如有问题检查邮件客户端兼容性 |
 | `RACE` 数据竞争 | 共享变量未加锁 | `go test -race` 定位 |
 
 ## 8. 提交与发布

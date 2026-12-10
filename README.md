@@ -7,7 +7,7 @@
   <img src="https://img.shields.io/badge/License-MIT-green?style=for-the-badge" alt="License">
 </p>
 
-<p align="center">一个高性能的数据库报表生成与邮件发送系统，支持百万行流式处理。</p>
+<p align="center">一个数据库报表生成与邮件发送系统，支持大结果集低内存导出。</p>
 
 <p align="center">
   <a href="README.en.md">English</a> ·
@@ -34,10 +34,10 @@
 ## 功能特性
 
 - **多数据库支持** — MySQL、PostgreSQL、Oracle、ClickHouse 统一接口
-- **流式查询** — 百万级数据量低内存占用（基于 `database/sql` 的 `rows.Next()` 回调）
+- **流式导出** — 查询结果逐行写入临时文件，再由 Excelize `StreamWriter` 生成工作簿；内存不随总行数线性增长
 - **并发 Sheet** — 单报表内多 Sheet 并行查询，受信号量限制保护连接池
 - **邮件发送** — SMTP + STARTTLS 加密、附件 base64 编码、抄送/密送、超时控制
-- **配置灵活** — YAML 配置，强校验，支持 viper 热重载（运行时改文件即可生效）
+- **配置灵活** — YAML 配置、强校验、环境变量覆盖和 viper 热重载；每次 Run 使用一致的配置快照
 - **Mock 测试** — 内置 `db.MockDB`、`mail.MockMail`，纯单元测试无需数据库
 - **容器化** — 多阶段 Dockerfile，体积小，支持 K8s CronJob 调度
 - **可观测** — 关键流程含 `log.Printf` 日志，文件输出可对接采集器
@@ -91,7 +91,7 @@ cp configs/config.yaml.example config.yaml
 | 变量 | 作用 | 默认 |
 |------|------|------|
 | `REPORT_INTEGRATION` | 设置为非空时启用集成测试（真实数据库 / SMTP） | 未设置 → 跳过集成测试 |
-| `CONFIG_PATH`        | 自定义配置文件目录（通过 viper 路径列表） | `./`、`./configs/`、`/`
+| `CONFIG_PATH`        | 指定 `config.yaml` 所在目录 | 未设置时按默认路径搜索
 
 集成测试示例：
 
@@ -184,11 +184,10 @@ reports:
 
 ### 大数据量
 
-| 数据量 | 模式 | 内存参考 |
+| 数据量 | 模式 | 资源特点 |
 |--------|------|----------|
-| < 10 万行  | 普通 | ~100MB |
-| 10-100 万  | 流式（`enableStream: true`）| ~100MB |
-| > 100 万   | 流式 + 较大 `batchSize` | ~200MB |
+| 常规数据量 | 普通（`enableStream: false`） | 全量结果驻留内存 |
+| 大结果集 | 流式（`enableStream: true`） | 逐行暂存并流式写工作簿；需预留临时磁盘空间 |
 
 ### 连接池建议
 
@@ -285,10 +284,10 @@ err := mail.Send(msg)  // 返回错误
 A: `contentType` 使用 `text/plain;charset=utf-8` 或 `text/html;charset=utf-8`；附件文件名经过 MIME B 编码。
 
 ### Q: 大数据量 OOM？
-A: 开启 `enableStream: true`，调整 `batchSize`（默认 10000，10-50k 较常用）。
+A: 开启 `enableStream: true`，调整 `batchSize`（默认 10000，控制暂存文件 flush 频率），并预留临时磁盘空间。
 
 ### Q: 配置改了没生效？
-A: 工具内置 viper 热重载，保存 `config.yaml` 即生效；下一个 sheet/报表读取时使用新配置（不会中断正在运行的报表）。
+A: 工具内置 viper 热重载并触发配置变更回调。每次 `Run()` 使用启动时的配置快照，下一次调用会读取新配置；不会改变正在执行的报表。
 
 ### Q: 如何添加新数据库？
 A: 见 [docs/development.md#添加新的数据库驱动](docs/development.md)。

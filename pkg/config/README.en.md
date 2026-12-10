@@ -47,7 +47,7 @@ for _, r := range cfg.Reports {
 |--------|-------------|
 | `NewConfig() (*Config, error)` | Load + validate; start viper hot-reload watcher |
 | `(*Config).Validate() error` | Manual validation (called by `NewConfig`) |
-| `(*Config).Clone() *Config` | Read-only copy (thread-safe) |
+| `(*Config).Clone() *Config` | Deep snapshot without shared nested fields |
 | `(*Config).SetOnChange(func(*Config))` | Register hot-reload callback |
 | `(*Config).NotifyChange()` | Trigger callback (internal) |
 | `Database / Smtp / Reports` | See below |
@@ -68,6 +68,9 @@ type Database struct {
     MaxOpenConns    int
     MaxIdleConns    int
     ConnMaxLifetime string  // duration, e.g. "3m"
+    RetryMaxAttempts  int    // transient database errors; includes initial attempt
+    RetryInitialDelay string // duration, e.g. "250ms"
+    RetryMaxDelay     string // duration, e.g. "2s"
 }
 
 type Smtp struct {
@@ -91,6 +94,9 @@ database:
   maxOpenConns: 25
   maxIdleConns: 5
   connMaxLifetime: 3m
+  retryMaxAttempts: 3
+  retryInitialDelay: 250ms
+  retryMaxDelay: 2s
 
 smtp:
   host: smtp.example.com
@@ -102,7 +108,8 @@ smtp:
 
 reports:
   - name: daily_sales
-    workBook: { prefix: "sales_", dateFormat: "20060102", suffix: ".xlsx" }
+    partialFailurePolicy: send # send (default) or skip
+    workBook: { prefix: "sales_", dateFormat: "20060102", suffix: ".xlsx", existingFilePolicy: overwrite }
     sheets:
       - name: orders
         sql: "SELECT * FROM orders"
@@ -114,6 +121,8 @@ reports:
       to: ["manager@example.com"]
       subject: "Daily Sales"
 ```
+
+`workBook.existingFilePolicy` accepts `overwrite` (default), `error`, or `timestamp`; `partialFailurePolicy` accepts `send` (default) or `skip`. Empty values preserve the legacy behavior.
 
 ## Hot Reload
 

@@ -13,8 +13,8 @@ SMTP email delivery with STARTTLS, base64 attachments, CC / BCC, and timeout con
 - ✅ SMTP + PLAIN auth
 - ✅ STARTTLS (configurable `insecureSkipVerify`; **must be false in production**)
 - ✅ Multiple recipients: To / CC / BCC
-- ✅ Attachments: base64-encoded, RFC 2047 B-encoded file names
-- ✅ Configurable timeout
+- ✅ Attachments: streaming base64 encoding and MIME-safe file-name parameters without loading the whole file into memory
+- ✅ End-to-end timeout: connection, TLS, authentication, DATA, and QUIT share one deadline
 - ✅ Mock: `MockMail` with no network dependency
 
 ## Install
@@ -27,6 +27,7 @@ go get github.com/peterydd/report/pkg/mail
 
 ```go
 import (
+    "context"
     "log"
     "time"
     "github.com/peterydd/report/pkg/mail"
@@ -58,7 +59,9 @@ sender := mail.NewSendMail(
     30*time.Second,
 )
 
-if err := sender.Send(msg); err != nil {
+ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+defer cancel()
+if err := sender.SendContext(ctx, msg); err != nil {
     log.Fatal(err)
 }
 ```
@@ -67,12 +70,13 @@ if err := sender.Send(msg); err != nil {
 
 | Symbol | Description |
 |--------|-------------|
-| `Mail` (interface) | `Auth()` + `Send(m *Message) error` |
+| `Mail` (interface) | `Auth()` + `Send(...)` + `SendContext(...)` |
 | `SetMessage(from, to, cc, bcc []string, subject, body, contentType string, attachment *Attach) *Message` | Build a message |
 | `SetAttach(name, contentType string, withFile bool) *Attach` | Build an attachment |
-| `NewSendMail(host, port, username, password string, insecureSkipVerify bool, timeout time.Duration) *SendMail` | Build a sender (`timeout=0` → 30s) |
+| `NewSendMail(host, port, username, password string, insecureSkipVerify bool, timeout time.Duration) *SendMail` | Build a sender (`timeout<=0` → 30s; covers the complete SMTP transaction) |
 | `(*SendMail).Auth()` | Explicit auth (called by `Send`) |
 | `(*SendMail).Send(m *Message) error` | Send |
+| `(*SendMail).SendContext(ctx context.Context, m *Message) error` | Send with caller cancellation and deadline support |
 
 ## Message Fields
 
@@ -92,33 +96,31 @@ type Message struct {
 From: <from>
 To: <to1>,<to2>
 Cc: <cc1>,...
-Bcc: <bcc1>,...
 Subject: <subject>
 MIME-Version: 1.0
 Date: <RFC1123>
-Content-Type: multipart/mixed; boundary=GoBoundary
+Content-Type: multipart/mixed; boundary=<random-boundary>
 
---GoBoundary
+--<random-boundary>
 Content-Type: <contentType>
 
 <body>
 
---GoBoundary
+--<random-boundary>
 Content-Transfer-Encoding: base64
 Content-Disposition: attachment
 Content-Type: <attach.contentType>; name="=?UTF-8?B?<base64name>?="
 
 <base64 payload>
---GoBoundary--
+--<random-boundary>--
 ```
 
-> The boundary `GoBoundary` is hard-coded; collisions with body content are extremely unlikely.
+A fresh MIME boundary is generated for every message to avoid collisions with body or attachment content.
 
 ## BCC Privacy
 
 - Included in SMTP `Rcpt` list (required for delivery)
-- Included in `Bcc:` header (some clients may display it to recipients)
-- v1.1 will remove the `Bcc:` header for stronger privacy
+- Delivered through SMTP `RCPT TO` only and omitted from message headers
 
 > **v1.0.0 → v1.0.1 fix**: earlier `buildRecipients(m.to, m.cc, m.cc)` accidentally replaced BCC with CC, so BCC addresses were never delivered. Fixed in v1.0.1 to pass `m.bcc`.
 

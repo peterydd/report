@@ -1,10 +1,62 @@
 package db
 
 import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
 	"os"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+const pingFailureDriverName = "report-test-ping-failure"
+
+var pingFailureClosed atomic.Bool
+
+type pingFailureDriver struct{}
+
+func (pingFailureDriver) Open(string) (driver.Conn, error) { return pingFailureConn{}, nil }
+
+type pingFailureConn struct{}
+
+func (pingFailureConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("prepare is not supported")
+}
+
+func (pingFailureConn) Close() error {
+	pingFailureClosed.Store(true)
+	return nil
+}
+
+func (pingFailureConn) Begin() (driver.Tx, error) {
+	return nil, errors.New("transactions are not supported")
+}
+
+func (pingFailureConn) Ping(context.Context) error { return errors.New("ping failed") }
+
+func init() {
+	sql.Register(pingFailureDriverName, pingFailureDriver{})
+}
+
+func TestOpenConnectionClosesAfterPingFailure(t *testing.T) {
+	pingFailureClosed.Store(false)
+	conn, err := openConnection(pingFailureDriverName, "unused", nil)
+	if err == nil {
+		t.Fatal("openConnection() error = nil; want ping failure")
+	}
+	if conn != nil {
+		t.Fatal("openConnection() returned a connection after ping failure")
+	}
+	if !strings.Contains(err.Error(), "ping "+pingFailureDriverName+" database") {
+		t.Fatalf("openConnection() error = %q; want driver context", err)
+	}
+	if !pingFailureClosed.Load() {
+		t.Fatal("failed connection was not closed")
+	}
+}
 
 func execute(factory DBFactory, dataSourceName string) error {
 	db := factory.Create()

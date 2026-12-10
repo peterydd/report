@@ -7,7 +7,7 @@
   <img src="https://img.shields.io/badge/License-MIT-green?style=for-the-badge" alt="License">
 </p>
 
-<p align="center">A high-performance database report generator and email delivery system with million-row streaming support.</p>
+<p align="center">A database report generator and email delivery system with low-memory export for large result sets.</p>
 
 <p align="center">
   <a href="README.md">简体中文</a> ·
@@ -34,10 +34,10 @@
 ## Features
 
 - **Multi-Database Support** — unified interface for MySQL, PostgreSQL, Oracle, and ClickHouse
-- **Streaming Queries** — handle millions of rows with low memory via `database/sql` `rows.Next()` callbacks
+- **Streaming Export** — rows are spooled to a temporary file and written with Excelize `StreamWriter`, keeping memory independent of total row count
 - **Concurrent Sheets** — multi-sheet parallel queries within a single report, capped by a semaphore
 - **Email Delivery** — SMTP with STARTTLS, base64 attachments, CC/BCC, configurable timeout
-- **Flexible Configuration** — YAML with strict validation and viper hot-reload
+- **Flexible Configuration** — YAML, strict validation, environment overrides, and viper hot-reload; each Run uses a consistent config snapshot
 - **Mock Testing** — `db.MockDB` and `mail.MockMail` for dependency-free unit tests
 - **Container-Ready** — multi-stage Dockerfile, Kubernetes CronJob-friendly
 - **Observable** — key checkpoints logged via `log.Printf` for log aggregation
@@ -91,7 +91,7 @@ Without any flag, the tool runs the normal flow: load config → connect → que
 | Variable | Purpose | Default |
 |----------|---------|---------|
 | `REPORT_INTEGRATION` | Set to non-empty to run integration tests against real services | unset → skip |
-| `CONFIG_PATH`        | Override the config search directory list (viper) | `./`, `./configs/`, `/` |
+| `CONFIG_PATH`        | Directory containing `config.yaml` | Searches default paths when unset |
 
 Integration test example:
 
@@ -184,11 +184,10 @@ See [docs/architecture.md](docs/architecture.md) for layers and concurrency mode
 
 ### Dataset Size
 
-| Rows | Mode | Memory |
-|------|------|--------|
-| < 100K   | Normal | ~100MB |
-| 100K-1M  | Stream (`enableStream: true`) | ~100MB |
-| > 1M     | Stream with larger `batchSize` | ~200MB |
+| Rows | Mode | Resource profile |
+|------|------|------------------|
+| Typical result | Normal (`enableStream: false`) | Entire result stays in memory |
+| Large result | Stream (`enableStream: true`) | Rows are spooled and streamed into the workbook; reserve temp disk space |
 
 ### Connection Pool
 
@@ -279,10 +278,10 @@ err := mail.Send(msg)  // returns the mocked error
 A: Use `contentType: "text/plain;charset=utf-8"` (or `text/html;charset=utf-8`). Attachment file names are MIME B-encoded.
 
 ### Q: OOM on large datasets?
-A: Enable `enableStream: true` and tune `batchSize` (10K–50K is typical).
+A: Enable `enableStream: true`, tune `batchSize` (10K–50K is typical flush cadence), and reserve enough temporary disk space.
 
 ### Q: Config edits not taking effect?
-A: The tool watches `config.yaml` via viper; new values are picked up before the next sheet/report runs (in-flight reports are not interrupted).
+A: The tool watches `config.yaml` via viper and triggers the change callback. Each `Run()` uses a startup snapshot; the next call sees the new values.
 
 ### Q: How do I add a new database?
 A: See [docs/development.md#adding-a-new-database-driver](docs/development.md).

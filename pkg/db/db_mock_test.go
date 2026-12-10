@@ -1,9 +1,30 @@
 package db
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 )
+
+func TestMockDBContextCancellation(t *testing.T) {
+	database := NewMockDB()
+	database.SetQueryWait("SELECT blocked", make(chan struct{}))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	if _, err := database.QueryContext(ctx, "SELECT blocked"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("QueryContext() error = %v; want context.DeadlineExceeded", err)
+	}
+
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	streamCancel()
+	if err := database.QueryStreamContext(streamCtx, "SELECT stream", func([]interface{}) error { return nil }, 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("QueryStreamContext() error = %v; want context.Canceled", err)
+	}
+	if err := database.ExecuteContext(streamCtx, "UPDATE test"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ExecuteContext() error = %v; want context.Canceled", err)
+	}
+}
 
 func TestMockDBConnect(t *testing.T) {
 	db := NewMockDB()

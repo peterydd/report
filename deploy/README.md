@@ -8,6 +8,7 @@
 | `k8s CronJob` | 集群 / 多节点 | Kubernetes 原生 CronJob |
 
 `deploy/docker/docker-compose.e2e.yml` 保留为 E2E 测试用，**不要**用于生产。
+macOS 也可用 Apple Container 执行完整 E2E：`make e2e-container`（首次运行会从 Docker Hub 拉取 MySQL 与 Mailpit 镜像；需要 `container`、`openssl`、`curl` 和 `nc`）。
 
 ---
 
@@ -118,8 +119,7 @@ kubectl debug -n report -it --image=busybox:1.36 --target=report
 - requests: `100m CPU / 128Mi RAM`
 - limits: `1 CPU / 512Mi RAM`
 
-大报表（百万行）建议把内存 limit 提到 `2Gi`；Excel 流式写入内存峰
-值 ≈ 50MB / sheet。`activeDeadlineSeconds: 1800` 防止卡死。
+大报表建议同时提高内存与临时存储配额；流式模式将行暂存到系统临时目录，临时磁盘用量随查询结果增长。`activeDeadlineSeconds: 1800` 防止卡死。
 
 ### 2.6 升级与回滚
 

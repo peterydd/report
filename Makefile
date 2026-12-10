@@ -193,9 +193,6 @@ clean:
 	@if exist report-*.exe ( del /F /Q report-*.exe ) else ( @rm -f report-* )
 	@if exist report-windows-amd64.exe ( del /F /Q report-windows-amd64.exe )
 	@if exist report-linux-amd64 ( del /F /Q report-linux-amd64 )
-	@if exist *.xlsx ( del /F /Q *.xlsx ) else ( @rm -f *.xlsx )
-	@if exist pkg\excel\*.xlsx ( del /F /Q pkg\excel\*.xlsx ) else ( @rm -f pkg/excel/*.xlsx )
-	@if exist internal\app\*.xlsx ( del /F /Q internal\app\*.xlsx ) else ( @rm -f internal/app/*.xlsx )
 	@if exist coverage.out ( del /F /Q coverage.out ) else ( @rm -f coverage.out )
 	@if exist coverage.html ( del /F /Q coverage.html ) else ( @rm -f coverage.html )
 
@@ -205,18 +202,26 @@ clean-all: clean docker-clean
 	@echo "$(GREEN)Deep clean complete$(NC)"
 
 # =============================================================================
-# E2E 相关（docker-compose + MySQL + MailHog）
+# E2E 相关（docker-compose + MySQL + Mailpit）
 # =============================================================================
 
 COMPOSE_FILE=deploy/docker/docker-compose.e2e.yml
 E2E_TAGS=e2e
-E2E_TEST_PKGS=./test/e2e/...
+E2E_TEST_PKGS=./deploy/e2e/...
 
 .PHONY: e2e-up
-# 启动 E2E 依赖栈（MySQL + MailHog）
+# 启动 E2E 依赖栈（MySQL + STARTTLS Mailpit）
 e2e-up:
-	@echo "$(GREEN)Starting E2E stack (mysql + mailhog)...$(NC)"
-	docker compose -f $(COMPOSE_FILE) up -d
+	@echo "$(GREEN)Starting E2E stack (mysql + mailpit)...$(NC)"
+	@mkdir -p deploy/e2e/.tls
+	@if [ ! -f deploy/e2e/.tls/server.crt ] || [ ! -f deploy/e2e/.tls/server.key ]; then \
+		openssl req -x509 -newkey rsa:2048 -nodes \
+			-keyout deploy/e2e/.tls/server.key \
+			-out deploy/e2e/.tls/server.crt \
+			-subj "/CN=127.0.0.1" \
+			-addext "subjectAltName=IP:127.0.0.1,DNS:localhost" -days 365; \
+	fi
+	docker compose -f $(COMPOSE_FILE) up -d --wait --wait-timeout 120
 	@echo "$(YELLOW)Waiting for services to become healthy...$(NC)"
 	@docker compose -f $(COMPOSE_FILE) ps
 
@@ -240,8 +245,6 @@ e2e-test:
 .PHONY: e2e
 # 完整 E2E：up → test → down
 e2e: e2e-up
-	@echo "$(GREEN)Waiting 5s for services to settle...$(NC)"
-	@sleep 5
 	@$(MAKE) e2e-test || ( $(MAKE) e2e-down && exit 1 )
 	@$(MAKE) e2e-down
 	@echo "$(GREEN)E2E complete.$(NC)"
@@ -251,6 +254,11 @@ e2e: e2e-up
 e2e-clean:
 	@echo "$(YELLOW)Removing E2E stack and volumes...$(NC)"
 	docker compose -f $(COMPOSE_FILE) down -v
+
+.PHONY: e2e-container
+# 使用 macOS Apple Container CLI 自动启动依赖、跑测试并清理容器
+e2e-container:
+	bash scripts/e2e-container.sh
 
 # =============================================================================
 # Docker 相关
@@ -382,10 +390,11 @@ help:
 	@echo '  $(YELLOW)make docker-scout$(NC)     扫描镜像安全漏洞'
 	@echo ''
 	@echo '$(GREEN)E2E Targets:$(NC)'
-	@echo '  $(YELLOW)make e2e-up$(NC)           启动 MySQL + MailHog 容器'
+	@echo '  $(YELLOW)make e2e-up$(NC)           启动 MySQL + Mailpit 容器（需 openssl）'
 	@echo '  $(YELLOW)make e2e-test$(NC)         跑 E2E Go 测试（需先 e2e-up）'
 	@echo '  $(YELLOW)make e2e-down$(NC)         停止 E2E 容器'
 	@echo '  $(YELLOW)make e2e$(NC)              up → test → down 完整流程'
+	@echo '  $(YELLOW)make e2e-container$(NC)     Apple Container 完整 E2E（macOS）'
 	@echo '  $(YELLOW)make e2e-clean$(NC)        删除 E2E 容器与卷'
 	@echo ''
 	@echo '$(GREEN)Release Targets:$(NC)'

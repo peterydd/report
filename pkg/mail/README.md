@@ -13,8 +13,8 @@ SMTP 邮件发送包，支持 STARTTLS、base64 附件、CC / BCC、超时控制
 - ✅ SMTP + PLAIN 认证
 - ✅ STARTTLS（可配置 `insecureSkipVerify`，**生产必须 false**）
 - ✅ 多收件人：To / CC / BCC
-- ✅ 附件：base64 编码、文件名 RFC 2047 B 编码
-- ✅ 超时控制（`timeout` 字段）
+- ✅ 附件：流式 base64 编码、通过 MIME 参数安全编码文件名，大文件无需整体载入内存
+- ✅ 全流程超时控制：连接、TLS、认证、DATA 与 QUIT 共享 `timeout` deadline
 - ✅ Mock：`MockMail` 零网络依赖
 
 ## 安装
@@ -27,6 +27,7 @@ go get github.com/peterydd/report/pkg/mail
 
 ```go
 import (
+    "context"
     "log"
     "time"
     "github.com/peterydd/report/pkg/mail"
@@ -58,7 +59,9 @@ sender := mail.NewSendMail(
     30*time.Second,
 )
 
-if err := sender.Send(msg); err != nil {
+ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+defer cancel()
+if err := sender.SendContext(ctx, msg); err != nil {
     log.Fatal(err)
 }
 ```
@@ -67,12 +70,13 @@ if err := sender.Send(msg); err != nil {
 
 | 符号 | 说明 |
 |------|------|
-| `Mail` (interface) | `Auth()` + `Send(m *Message) error` |
+| `Mail` (interface) | `Auth()` + `Send(...)` + `SendContext(...)` |
 | `SetMessage(from string, to, cc, bcc []string, subject, body, contentType string, attachment *Attach) *Message` | 构造邮件 |
 | `SetAttach(name, contentType string, withFile bool) *Attach` | 构造附件 |
-| `NewSendMail(host, port, username, password string, insecureSkipVerify bool, timeout time.Duration) *SendMail` | 构造发送器（`timeout=0` 默认 30s） |
+| `NewSendMail(host, port, username, password string, insecureSkipVerify bool, timeout time.Duration) *SendMail` | 构造发送器（`timeout<=0` 默认 30s；覆盖完整 SMTP 流程） |
 | `(*SendMail).Auth()` | 显式认证（`Send` 内部会调用） |
 | `(*SendMail).Send(m *Message) error` | 发送 |
+| `(*SendMail).SendContext(ctx context.Context, m *Message) error` | 支持调用方取消和 deadline 的发送 |
 
 ## 消息字段
 
@@ -99,33 +103,31 @@ type Message struct {
 From: <from>
 To: <to1>,<to2>
 Cc: <cc1>,...
-Bcc: <bcc1>,...        # 出现在头部但不展示给收件人客户端
 Subject: <subject>
 MIME-Version: 1.0
 Date: <RFC1123>
-Content-Type: multipart/mixed; boundary=GoBoundary
+Content-Type: multipart/mixed; boundary=<random-boundary>
 
---GoBoundary
+--<random-boundary>
 Content-Type: <contentType>
 
 <body>
 
---GoBoundary
+--<random-boundary>
 Content-Transfer-Encoding: base64
 Content-Disposition: attachment
 Content-Type: <attach.contentType>; name="=?UTF-8?B?<base64name>?="
 
 <base64 payload>
---GoBoundary--
+--<random-boundary>--
 ```
 
-> 注意：MIME 边界硬编码为 `GoBoundary`，如邮件内容恰好出现该字符串会被截断（极小概率）。
+MIME boundary 每封邮件随机生成，避免与正文或附件内容冲突。
 
 ## BCC 隐私
 
 - 出现在 SMTP `Rcpt` 列表中（必须，否则收件人收不到）
-- 出现在邮件头 `Bcc:` 中（**当前实现包含**；RFC 允许但部分客户端会展示给收件人）
-- v1.1 计划：从 `Bcc:` 头部中移除以加强隐私
+- 仅通过 SMTP `RCPT TO` 投递，不写入邮件头，其他收件人看不到密送地址
 
 > **v1.0.0 → v1.0.1 修复**：早期 `buildRecipients(m.to, m.cc, m.cc)` 把 BCC 替换为 CC，BCC 实际未投递；已在 v1.0.1 修复为 `m.bcc`。
 

@@ -1,0 +1,42 @@
+database:
+  driver: "mysql"
+  source: "report:report@tcp(127.0.0.1:13306)/reportdb?parseTime=true&charset=utf8mb4"
+  maxOpenConns: 4
+  maxIdleConns: 2
+  connMaxLifetime: "3m"
+
+smtp:
+  host: "127.0.0.1"
+  port: "1025"
+  username: "qa@report.local"
+  password: "e2e-only"
+  insecureSkipVerify: true
+  timeout: "10s"
+
+reports:
+  - name: "E2E Orders"
+    partialFailurePolicy: "send"
+    workBook:
+      prefix: "e2e_orders_"
+      dateFormat: "20060102"
+      suffix: ".xlsx"
+      existingFilePolicy: "overwrite"
+    sheets:
+      - name: "Orders"
+        sql: "SELECT id, customer, amount, created FROM e2e_orders ORDER BY id"
+        column: "ID,Customer,Amount,Created"
+        isSum: false
+        sumBeginColumn: 0
+        enableStream: false
+        batchSize: 100
+    message:
+      from: "qa@report.local"
+      to: ["qa@report.local"]
+      cc: []
+      bcc: []
+      subject: "E2E Orders Report"
+      body: "orders report attached"
+      contentType: "text/plain;charset=utf-8"
+      attachment:
+        contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        withFile: true

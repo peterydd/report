@@ -16,6 +16,7 @@
 - ✅ 冻结首行（`Freeze: true, YSplit: 1`）
 - ✅ 流式 Sheet：`SetSheetStream` + `AddRow` 增量追加
 - ✅ 中英文件名/列名兼容
+- ✅ 原子发布：成功写入并关闭临时文件后再替换最终工作簿
 
 ## 安装
 
@@ -55,7 +56,7 @@ if err := spreadsheet.Create(); err != nil {
 | 符号 | 说明 |
 |------|------|
 | `SetSheet(name, sql, column string, isSum bool, sumBeginCol int, data [][]interface{}) *Sheet` | 构造普通 Sheet（数据一次性传入） |
-| `SetSheetStream(name, sql, column string, isSum bool, sumBeginCol, batchSize int) *Sheet` | 构造流式 Sheet（`batchSize<=0` 时默认 10000） |
+| `SetSheetStream(name, sql, column string, isSum bool, sumBeginCol, batchSize int) *Sheet` | 构造流式 Sheet（`batchSize<=0` 时默认 10000；每批 flush 一次暂存文件） |
 | `(*Sheet).AddRow(row []interface{})` | 流式追加一行 |
 | `(*Sheet).GetRowCount() int` | 行数（含表头？否，仅数据行） |
 | `(*Sheet).ClearData()` | 清空数据，节省内存 |
@@ -84,19 +85,18 @@ type Sheet struct {
 
 `isSum=true` 时：
 
-- 在最后一行写 `Total/总计`（合并首行到求和列的最后一列）
+- 在最后一行 A 列写 `Total/总计`
 - 对 `sumBeginColumn` 到最后一列写 `=SUM(列2:列N)` 公式
 
-示例：5 列（A-E），`sumBeginColumn=3` → 总计行写 `Total/总计` 合并 A3:E3，并对 C/D/E 写 `=SUM(C2:CN)`。
+示例：5 列（A-E），`sumBeginColumn=3` → 总计行 A 列写 `Total/总计`，并对 C/D/E 写 `=SUM(C2:CN)`。
 
 ## 冻结窗格
 
 每个 sheet 默认冻结首行（`A2` 为左上角）。当前不支持自定义；如需冻结首列或更多，v1.1 计划。
 
-## 流式模式的限制
+## 流式模式
 
-- 数据仍驻留在 `Sheet.data`（不会自动落盘），适用于百万行级
-- 真正 O(1) 流写（`excelize.StreamWriter`）在 [ROADMAP v1.1](../../ROADMAP.md)
+`SetSheetStream` 将每行暂存到系统临时目录中的 gob 文件；`SpreadSheet.Create` 再通过 Excelize `StreamWriter` 逐行生成工作簿，并在完成后删除暂存文件。内存随单行大小增长，临时磁盘用量随结果总量增长。请确保运行环境允许写入临时目录，并为临时文件预留空间；若未调用 `Create`，请调用 `Sheet.Cleanup()`。
 
 ## 命名约束
 
@@ -110,6 +110,8 @@ go test ./pkg/excel
 ```
 
 `excel_test.go` 覆盖：空 sheet、含数据 sheet、含 SUM sheet、含冻结 sheet。
+
+工作簿保存失败时会清理同目录临时文件，并尽量保留原目标文件；Windows 覆盖同名文件时使用备份与回滚流程。
 
 ## 关联
 

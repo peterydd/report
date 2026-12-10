@@ -43,6 +43,8 @@ SMTP 发送（含 attachment、CC、BCC）
 退出码 0
 ```
 
+进程收到 `Ctrl+C` 或 `SIGTERM` 时会触发优雅取消，正在进行的数据库查询、流式处理和 SMTP 事务会尽快退出并返回取消错误。
+
 ---
 
 ## 2. 本地二进制部署
@@ -201,8 +203,8 @@ kubectl debug -n report -it --image=busybox:1.36 --target=report
 - requests：`100m CPU / 128Mi RAM`
 - limits：`1 CPU / 512Mi RAM`
 
-大报表（百万行）建议把内存 limit 提到 `2Gi`；Excel 流式写入
-内存峰值 ≈ 50MB / sheet。`activeDeadlineSeconds: 1800` 防止卡死。
+大报表需要按行大小调内存，并为临时目录预留足够磁盘空间；流式导出会
+把查询行暂存到临时文件。`activeDeadlineSeconds: 1800` 防止卡死。
 
 ### 4.6 升级与回滚
 

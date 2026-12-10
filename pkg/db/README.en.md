@@ -26,13 +26,16 @@ go get github.com/peterydd/report/pkg/db
 
 ```go
 import (
+    "context"
     "log"
     "time"
     "github.com/peterydd/report/pkg/db"
 )
 
 database := db.NewDB(db.ParseDBType("mysql"))
-if err := database.Connect(
+ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+defer cancel()
+if err := database.ConnectContext(ctx,
     "user:pass@tcp(127.0.0.1:3306)/dbname",
     &db.ConnPoolConfig{
         MaxOpenConns:    25,
@@ -45,10 +48,10 @@ if err := database.Connect(
 defer database.Close()
 
 // One-shot query
-rows, err := database.Query("SELECT id, name FROM users WHERE active = ?", true)
+rows, err := database.QueryContext(ctx, "SELECT id, name FROM users WHERE active = ?", true)
 
 // Streaming query
-err = database.QueryStream("SELECT * FROM big_table", func(row []interface{}) error {
+err = database.QueryStreamContext(ctx, "SELECT * FROM big_table", func(row []interface{}) error {
     log.Printf("row: %v", row)
     return nil
 }, 10000)
@@ -72,12 +75,18 @@ err = database.QueryStream("SELECT * FROM big_table", func(row []interface{}) er
 ```go
 type DB interface {
     Connect(dataSourceName string, poolConfig *ConnPoolConfig) error
+    ConnectContext(ctx context.Context, dataSourceName string, poolConfig *ConnPoolConfig) error
     Query(query string, args ...interface{}) ([][]interface{}, error)
+    QueryContext(ctx context.Context, query string, args ...interface{}) ([][]interface{}, error)
     QueryStream(query string, handler RowHandler, batchSize int) error
+    QueryStreamContext(ctx context.Context, query string, handler RowHandler, batchSize int) error
     Execute(query string, args ...interface{}) error
+    ExecuteContext(ctx context.Context, query string, args ...interface{}) error
     Close() error
 }
 ```
+
+The non-Context methods remain for compatibility and use `context.Background()` internally. Prefer the Context variants in new code for cancellation and deadlines.
 
 ### Common Types
 

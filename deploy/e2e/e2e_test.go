@@ -1,20 +1,21 @@
+//go:build e2e
+
 /*
 Package e2e - end-to-end test harness.
 包 e2e - 端到端测试工具。
 
 This package exercises the full report pipeline against real services spun
-up by deploy/docker/docker-compose.e2e.yml (MySQL 8.0 + MailHog). It is
+up by deploy/docker/docker-compose.e2e.yml (MySQL 8.0 + STARTTLS Mailpit). It is
 opt-in: skipped unless REPORT_INTEGRATION=1 AND REPORT_E2E=1 are set.
 
 Run from the repository root:
   docker compose -f deploy/docker/docker-compose.e2e.yml up -d
   REPORT_INTEGRATION=1 REPORT_E2E=1 \
-      go test -count=1 -tags e2e ./test/e2e/...
+      go test -count=1 -tags e2e ./deploy/e2e/...
   docker compose -f deploy/docker/docker-compose.e2e.yml down
 
 Build tag `e2e` keeps this file out of the default `go test ./...` run.
 */
-//go:build e2e
 
 package e2e
 
@@ -28,18 +29,20 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/peterydd/report/internal/app"
 	"github.com/peterydd/report/pkg/config"
+	"github.com/xuri/excelize/v2"
 )
 
-// configDir resolves the absolute path of test/e2e/fixtures/config so
-// viper.AddConfigPath can pick up e2e.yaml regardless of the test binary's
+// configDir resolves the absolute path of deploy/e2e/fixtures/config so
+// viper.AddConfigPath can pick up config.yaml regardless of the test binary's
 // working directory (which is package-specific when go test runs).
-// configDir 解析 test/e2e/fixtures/config 的绝对路径，使 viper 在任意
-// 工作目录下都能找到 e2e.yaml。
+// configDir 解析 deploy/e2e/fixtures/config 的绝对路径，使 viper 在任意
+// 工作目录下都能找到 config.yaml。
 func configDir(t *testing.T) string {
 	t.Helper()
 	_, file, _, ok := runtime.Caller(0)
@@ -49,42 +52,49 @@ func configDir(t *testing.T) string {
 	return filepath.Join(filepath.Dir(file), "fixtures", "config")
 }
 
-// mailhogMessages is the trimmed MailHog /api/v2/messages response shape we
-// care about. MailHog returns much more; we only decode what we assert on.
-// mailhogMessages 是我们关心的 MailHog /api/v2/messages 响应子集。
-type mailhogMessages struct {
-	Total int `json:"total"`
-	Items []struct {
+// mailpitMessages is the trimmed Mailpit /api/v1/messages response shape.
+// mailpitMessages 是 Mailpit /api/v1/messages 响应中测试所需的字段。
+type mailpitMessages struct {
+	Total    int `json:"total"`
+	Messages []struct {
 		ID      string `json:"ID"`
-		From    struct {
-			Mailbox string `json:"Mailbox"`
-			Domain string `json:"Domain"`
-		} `json:"From"`
-		To []struct {
-			Mailbox string `json:"Mailbox"`
-			Domain string `json:"Domain"`
+		Subject string `json:"Subject"`
+		Snippet string `json:"Snippet"`
+		To      []struct {
+			Address string `json:"Address"`
 		} `json:"To"`
-		Content struct {
-			Headers map[string][]string `json:"Headers"`
-			Body    string              `json:"Body"`
-		} `json:"Content"`
-	} `json:"Items"`
+	} `json:"messages"`
 }
 
-// TestE2E_FullPipeline spins up the App against MySQL + MailHog, runs the
+type mailpitMessage struct {
+	ID          string `json:"ID"`
+	Attachments []struct {
+		PartID      string `json:"PartID"`
+		FileName    string `json:"FileName"`
+		ContentType string `json:"ContentType"`
+		Size        int64  `json:"Size"`
+	} `json:"Attachments"`
+}
+
+// TestE2E_FullPipeline spins up the App against MySQL + Mailpit, runs the
 // report, and asserts that:
-//  1. Run() returns nil (no DB / SMTP errors)
+//  1. Run() returns nil when all report steps succeed
 //  2. An .xlsx file is produced in the test working directory
-//  3. MailHog's HTTP API reports exactly one message with the expected
-//     subject and recipient
+//  3. The workbook contains the expected sheet, headers, and rows
+//  4. Mailpit receives the expected message and an attachment identical to
+//     the generated workbook
 //
-// TestE2E_FullPipeline 启动 App 连接 MySQL + MailHog，运行报表并断言：
-//   1. Run() 返回 nil
-//   2. 当前工作目录生成 .xlsx 文件
-//   3. MailHog HTTP API 报告恰好一封主题与收件人匹配的邮件
+// TestE2E_FullPipeline 启动 App 连接 MySQL + Mailpit，运行报表并断言：
+//  1. 所有报表步骤成功时 Run() 返回 nil
+//  2. 当前工作目录生成 .xlsx 文件
+//  3. 工作簿包含预期 Sheet、表头和数据行
+//  4. Mailpit 收到预期邮件，且附件与生成的工作簿完全一致
 func TestE2E_FullPipeline(t *testing.T) {
-	if os.Getenv("REPORT_INTEGRATION") == "" || os.Getenv("REPORT_E2E") == "" {
+	if os.Getenv("REPORT_E2E") == "" {
 		t.Skip("set REPORT_INTEGRATION=1 REPORT_E2E=1 to run end-to-end tests")
+	}
+	if os.Getenv("REPORT_INTEGRATION") == "" {
+		t.Fatal("REPORT_E2E=1 requires REPORT_INTEGRATION=1")
 	}
 
 	// Make viper look at our fixture directory.
@@ -95,15 +105,15 @@ func TestE2E_FullPipeline(t *testing.T) {
 	// time to finish initialising the schema.
 	// 等待 MySQL 最多 30s 以便 docker compose 完成 schema 初始化。
 	if err := waitForPort("127.0.0.1:13306", 30*time.Second); err != nil {
-		t.Skipf("MySQL not reachable, did you run `make e2e-up`? %v", err)
+		t.Fatalf("MySQL is not reachable; start the E2E stack first: %v", err)
 	}
-	if err := waitForHTTP("http://127.0.0.1:8025/api/v2/messages", 30*time.Second); err != nil {
-		t.Skipf("MailHog not reachable, did you run `make e2e-up`? %v", err)
+	if err := waitForHTTP("http://127.0.0.1:8025/api/v1/messages", 30*time.Second); err != nil {
+		t.Fatalf("Mailpit is not reachable; start the E2E stack first: %v", err)
 	}
 
-	// Clear any leftover MailHog messages from a previous run.
-	// 清空 MailHog 上一轮残留的邮件。
-	resetMailhog(t)
+	// Clear any leftover Mailpit messages from a previous run.
+	// 清空 Mailpit 上一轮残留的邮件。
+	resetMailpit(t)
 
 	// Load the e2e config fixture explicitly so the test is independent
 	// of whatever config.yaml the developer happens to have in the cwd.
@@ -127,29 +137,96 @@ func TestE2E_FullPipeline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected an .xlsx report: %v", err)
 	}
+	t.Cleanup(func() { _ = os.Remove(filepath.Join(".", xlsx.Name())) })
 	if xlsx.Size() == 0 {
 		t.Errorf("xlsx %s is empty", xlsx.Name())
 	}
+	workbookPath := filepath.Join(".", xlsx.Name())
+	workbookBytes, err := os.ReadFile(workbookPath)
+	if err != nil {
+		t.Fatalf("read generated workbook: %v", err)
+	}
+	assertWorkbookContents(t, bytes.NewReader(workbookBytes))
 
-	// 2. MailHog received exactly one message.
-	// 2. MailHog 收到恰好一封邮件。
-	msgs := fetchMailhog(t)
+	// 2. Mailpit received exactly one message.
+	// 2. Mailpit 收到恰好一封邮件。
+	msgs := fetchMailpit(t)
 	if msgs.Total != 1 {
-		t.Fatalf("expected 1 MailHog message, got %d", msgs.Total)
+		t.Fatalf("expected 1 Mailpit message, got %d", msgs.Total)
 	}
-	m := msgs.Items[0]
-	if got := m.Content.Headers["Subject"]; len(got) == 0 || got[0] != "E2E Orders Report" {
-		gotDump, _ := json.Marshal(m.Content.Headers)
-		t.Errorf("unexpected subject: %s", string(gotDump))
+	m := msgs.Messages[0]
+	if m.Subject != "E2E Orders Report" {
+		t.Errorf("unexpected subject: %q", m.Subject)
 	}
-	if len(m.To) != 1 || m.To[0].Mailbox != "qa" || m.To[0].Domain != "report.local" {
+	if len(m.To) != 1 || m.To[0].Address != "qa@report.local" {
 		t.Errorf("unexpected recipient: %+v", m.To)
 	}
-	if !bytes.Contains([]byte(m.Content.Body), []byte("orders report attached")) {
-		t.Errorf("body missing expected fragment; got: %s", m.Content.Body)
+	if !bytes.Contains([]byte(m.Snippet), []byte("orders report attached")) {
+		t.Errorf("body snippet missing expected fragment; got: %s", m.Snippet)
 	}
+	if m.ID == "" {
+		t.Fatal("Mailpit message is missing its ID")
+	}
+	detail := fetchMailpitMessage(t, m.ID)
+	if len(detail.Attachments) != 1 {
+		t.Fatalf("attachment count = %d; want 1", len(detail.Attachments))
+	}
+	attachment := detail.Attachments[0]
+	if attachment.FileName != xlsx.Name() {
+		t.Errorf("attachment filename = %q; want %q", attachment.FileName, xlsx.Name())
+	}
+	if attachment.ContentType != "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" {
+		t.Errorf("attachment content type = %q", attachment.ContentType)
+	}
+	if attachment.Size == 0 {
+		t.Fatal("attachment is empty")
+	}
+	attachmentBytes := fetchMailpitAttachment(t, m.ID, attachment.PartID)
+	if !bytes.Equal(attachmentBytes, workbookBytes) {
+		t.Fatal("email attachment bytes differ from the generated workbook")
+	}
+	assertWorkbookContents(t, bytes.NewReader(attachmentBytes))
+}
 
-	t.Cleanup(func() { _ = os.Remove(xlsx.Name()) })
+func assertWorkbookContents(t *testing.T, data io.Reader) {
+	t.Helper()
+	workbook, err := excelize.OpenReader(data)
+	if err != nil {
+		t.Fatalf("open workbook: %v", err)
+	}
+	defer workbook.Close()
+	if got := workbook.GetSheetList(); len(got) != 1 || got[0] != "Orders" {
+		t.Fatalf("sheet list = %v; want [Orders]", got)
+	}
+	rows, err := workbook.GetRows("Orders")
+	if err != nil {
+		t.Fatalf("read Orders rows: %v", err)
+	}
+	if len(rows) != 4 {
+		t.Fatalf("Orders row count = %d; want header plus 3 records", len(rows))
+	}
+	wantHeader := []string{"ID", "Customer", "Amount", "Created"}
+	if !equalStrings(rows[0], wantHeader) {
+		t.Fatalf("Orders header = %v; want %v", rows[0], wantHeader)
+	}
+	wantRows := [][]string{{"1", "alice"}, {"2", "bob"}, {"3", "carol"}}
+	for i, want := range wantRows {
+		if len(rows[i+1]) < len(want) || !equalStrings(rows[i+1][:len(want)], want) {
+			t.Errorf("Orders row %d prefix = %v; want %v", i+2, rows[i+1], want)
+		}
+	}
+}
+
+func equalStrings(got, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // waitForPort polls a TCP address until it accepts connections or the
@@ -192,35 +269,89 @@ func waitForHTTP(url string, timeout time.Duration) error {
 	return fmt.Errorf("timeout waiting for %s: %w", url, lastErr)
 }
 
-// resetMailhog deletes all messages currently held by MailHog.
-// resetMailhog 删除 MailHog 当前持有的所有邮件。
-func resetMailhog(t *testing.T) {
+// resetMailpit deletes all messages currently held by Mailpit.
+// resetMailpit 删除 Mailpit 当前持有的所有邮件。
+func resetMailpit(t *testing.T) {
 	t.Helper()
-	req, _ := http.NewRequest(http.MethodDelete, "http://127.0.0.1:8025/api/v1/messages", nil)
-	resp, err := http.DefaultClient.Do(req)
+	req, err := http.NewRequest(http.MethodDelete, "http://127.0.0.1:8025/api/v1/messages", nil)
 	if err != nil {
-		t.Logf("resetMailhog: %v (ignored)", err)
-		return
+		t.Fatalf("create Mailpit reset request: %v", err)
+	}
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatalf("reset Mailpit inbox: %v", err)
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, resp.Body)
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read Mailpit reset response: %v", err)
+	}
+	if resp.StatusCode/100 != 2 {
+		t.Fatalf("reset Mailpit inbox returned %s: %s", resp.Status, body)
+	}
 }
 
-// fetchMailhog returns the current MailHog inbox via /api/v2/messages.
-// fetchMailhog 通过 /api/v2/messages 拉取 MailHog 当前收件箱。
-func fetchMailhog(t *testing.T) mailhogMessages {
+// fetchMailpit returns the current Mailpit inbox via /api/v1/messages.
+// fetchMailpit 通过 /api/v1/messages 拉取 Mailpit 当前收件箱。
+func fetchMailpit(t *testing.T) mailpitMessages {
 	t.Helper()
-	resp, err := http.Get("http://127.0.0.1:8025/api/v2/messages")
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Get("http://127.0.0.1:8025/api/v1/messages")
 	if err != nil {
-		t.Fatalf("fetchMailhog: %v", err)
+		t.Fatalf("fetchMailpit: %v", err)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	var out mailhogMessages
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read Mailpit response: %v", err)
+	}
+	if resp.StatusCode/100 != 2 {
+		t.Fatalf("fetch Mailpit inbox returned %s: %s", resp.Status, body)
+	}
+	var out mailpitMessages
 	if err := json.Unmarshal(body, &out); err != nil {
-		t.Fatalf("decode MailHog response: %v (body=%s)", err, body)
+		t.Fatalf("decode Mailpit response: %v (body=%s)", err, body)
 	}
 	return out
+}
+
+func fetchMailpitMessage(t *testing.T, id string) mailpitMessage {
+	t.Helper()
+	url := "http://127.0.0.1:8025/api/v1/message/" + id
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Get(url)
+	if err != nil {
+		t.Fatalf("fetch Mailpit message: %v", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read Mailpit message: %v", err)
+	}
+	if resp.StatusCode/100 != 2 {
+		t.Fatalf("fetch Mailpit message returned %s: %s", resp.Status, body)
+	}
+	var out mailpitMessage
+	if err := json.Unmarshal(body, &out); err != nil {
+		t.Fatalf("decode Mailpit message: %v (body=%s)", err, body)
+	}
+	return out
+}
+
+func fetchMailpitAttachment(t *testing.T, id, partID string) []byte {
+	t.Helper()
+	url := "http://127.0.0.1:8025/api/v1/message/" + id + "/part/" + partID
+	resp, err := (&http.Client{Timeout: 10 * time.Second}).Get(url)
+	if err != nil {
+		t.Fatalf("fetch Mailpit attachment: %v", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read Mailpit attachment: %v", err)
+	}
+	if resp.StatusCode/100 != 2 {
+		t.Fatalf("fetch Mailpit attachment returned %s: %s", resp.Status, body)
+	}
+	return body
 }
 
 // dialTCP opens a TCP connection to the supplied host:port and closes it
@@ -238,13 +369,23 @@ func findXLSX(dir string) (os.FileInfo, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", dir, err)
 	}
+	var latest os.FileInfo
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
 		}
-		if filepath.Ext(e.Name()) == ".xlsx" {
-			return e.Info()
+		if filepath.Ext(e.Name()) == ".xlsx" && strings.HasPrefix(e.Name(), "e2e_orders_") {
+			info, err := e.Info()
+			if err != nil {
+				return nil, fmt.Errorf("inspect %s: %w", e.Name(), err)
+			}
+			if latest == nil || info.ModTime().After(latest.ModTime()) {
+				latest = info
+			}
 		}
 	}
-	return nil, fmt.Errorf("no .xlsx file in %s", dir)
+	if latest == nil {
+		return nil, fmt.Errorf("no e2e_orders_*.xlsx file in %s", dir)
+	}
+	return latest, nil
 }

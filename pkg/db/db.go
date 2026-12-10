@@ -24,7 +24,9 @@ Example / 示例:
 package db
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 
@@ -49,12 +51,20 @@ type RowHandler func(row []interface{}) error
 type DB interface {
 	// Connect establishes a connection to the database.
 	Connect(dataSourceName string, poolConfig *ConnPoolConfig) error
+	// ConnectContext establishes a connection and verifies it with the context.
+	ConnectContext(ctx context.Context, dataSourceName string, poolConfig *ConnPoolConfig) error
 	// Query executes a SELECT query and returns all results.
 	Query(query string, args ...interface{}) ([][]interface{}, error)
+	// QueryContext executes a SELECT query with cancellation support.
+	QueryContext(ctx context.Context, query string, args ...interface{}) ([][]interface{}, error)
 	// QueryStream executes a query and processes rows one at a time.
 	QueryStream(query string, handler RowHandler, batchSize int) error
+	// QueryStreamContext streams rows with cancellation support.
+	QueryStreamContext(ctx context.Context, query string, handler RowHandler, batchSize int) error
 	// Execute executes a non-SELECT query (INSERT, UPDATE, DELETE).
 	Execute(query string, args ...interface{}) error
+	// ExecuteContext executes a non-SELECT query with cancellation support.
+	ExecuteContext(ctx context.Context, query string, args ...interface{}) error
 	// Close closes the database connection.
 	Close() error
 }
@@ -68,6 +78,52 @@ type DBFactory interface {
 // DBBase provides common database functionality for all DB implementations.
 type DBBase struct {
 	conn *sql.DB
+}
+
+func openConnection(driver, dataSourceName string, poolConfig *ConnPoolConfig) (*sql.DB, error) {
+	return openConnectionContext(context.Background(), driver, dataSourceName, poolConfig)
+}
+
+func openConnectionContext(ctx context.Context, driver, dataSourceName string, poolConfig *ConnPoolConfig) (*sql.DB, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	conn, err := sql.Open(driver, dataSourceName)
+	if err != nil {
+		return nil, fmt.Errorf("open %s database: %w", driver, err)
+	}
+	if poolConfig != nil {
+		conn.SetConnMaxLifetime(poolConfig.ConnMaxLifetime)
+		conn.SetMaxOpenConns(poolConfig.MaxOpenConns)
+		conn.SetMaxIdleConns(poolConfig.MaxIdleConns)
+	}
+	if err := conn.PingContext(ctx); err != nil {
+		pingErr := fmt.Errorf("ping %s database: %w", driver, err)
+		if closeErr := conn.Close(); closeErr != nil {
+			return nil, errors.Join(pingErr, fmt.Errorf("close failed database connection: %w", closeErr))
+		}
+		return nil, pingErr
+	}
+	return conn, nil
+}
+
+func (d *DBBase) connect(driver, dataSourceName string, poolConfig *ConnPoolConfig) error {
+	return d.connectContext(context.Background(), driver, dataSourceName, poolConfig)
+}
+
+func (d *DBBase) connectContext(ctx context.Context, driver, dataSourceName string, poolConfig *ConnPoolConfig) error {
+	conn, err := openConnectionContext(ctx, driver, dataSourceName, poolConfig)
+	if err != nil {
+		return err
+	}
+	if d.conn != nil {
+		if err := d.conn.Close(); err != nil {
+			_ = conn.Close()
+			return fmt.Errorf("close existing database connection: %w", err)
+		}
+	}
+	d.conn = conn
+	return nil
 }
 
 // DBType enumerates supported database types.
@@ -125,7 +181,15 @@ func NewDB(t DBType) DB {
 // Query executes a SELECT query and returns all results as a slice of rows.
 // Each row is a slice of interface{} values.
 func (d *DBBase) Query(query string, args ...interface{}) (results [][]interface{}, err error) {
-	rows, err := d.conn.Query(query, args...)
+	return d.QueryContext(context.Background(), query, args...)
+}
+
+// QueryContext executes a SELECT query and returns all results as a slice of rows.
+func (d *DBBase) QueryContext(ctx context.Context, query string, args ...interface{}) (results [][]interface{}, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rows, err := d.conn.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query execution failed: %w", err)
 	}
@@ -163,11 +227,19 @@ func (d *DBBase) Query(query string, args ...interface{}) (results [][]interface
 // QueryStream executes a query and processes rows incrementally using a callback handler.
 // This is suitable for large datasets where loading all data into memory is impractical.
 func (d *DBBase) QueryStream(query string, handler RowHandler, batchSize int) error {
+	return d.QueryStreamContext(context.Background(), query, handler, batchSize)
+}
+
+// QueryStreamContext executes a query incrementally with cancellation support.
+func (d *DBBase) QueryStreamContext(ctx context.Context, query string, handler RowHandler, batchSize int) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if batchSize <= 0 {
 		batchSize = 10000
 	}
 
-	rows, err := d.conn.Query(query)
+	rows, err := d.conn.QueryContext(ctx, query)
 	if err != nil {
 		return fmt.Errorf("streaming query execution failed: %w", err)
 	}
@@ -181,6 +253,9 @@ func (d *DBBase) QueryStream(query string, handler RowHandler, batchSize int) er
 	columnPointers := make([]interface{}, len(columns))
 	rowCount := 0
 	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		line := make([]interface{}, len(columns))
 		for i := range line {
 			columnPointers[i] = &line[i]
@@ -207,7 +282,15 @@ func (d *DBBase) QueryStream(query string, handler RowHandler, batchSize int) er
 
 // Execute executes a non-SELECT query (INSERT, UPDATE, DELETE, etc.).
 func (d *DBBase) Execute(query string, args ...interface{}) error {
-	_, err := d.conn.Exec(query, args...)
+	return d.ExecuteContext(context.Background(), query, args...)
+}
+
+// ExecuteContext executes a non-SELECT query with cancellation support.
+func (d *DBBase) ExecuteContext(ctx context.Context, query string, args ...interface{}) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	_, err := d.conn.ExecContext(ctx, query, args...)
 	return err
 }
 
@@ -235,20 +318,11 @@ func (MysqlDBFactory) Create() DB {
 
 // Connect establishes connection to MySQL database.
 func (m *MysqlDB) Connect(dataSourceName string, poolConfig *ConnPoolConfig) error {
-	var err error
-	m.conn, err = sql.Open("mysql", dataSourceName)
-	if err != nil {
-		return err
-	}
-	if err := m.conn.Ping(); err != nil {
-		return err
-	}
-	if poolConfig != nil {
-		m.conn.SetConnMaxLifetime(poolConfig.ConnMaxLifetime)
-		m.conn.SetMaxOpenConns(poolConfig.MaxOpenConns)
-		m.conn.SetMaxIdleConns(poolConfig.MaxIdleConns)
-	}
-	return nil
+	return m.ConnectContext(context.Background(), dataSourceName, poolConfig)
+}
+
+func (m *MysqlDB) ConnectContext(ctx context.Context, dataSourceName string, poolConfig *ConnPoolConfig) error {
+	return m.connectContext(ctx, "mysql", dataSourceName, poolConfig)
 }
 
 // OracleDB implements DB interface for Oracle database.
@@ -267,20 +341,11 @@ func (OracleDBFactory) Create() DB {
 
 // Connect establishes connection to Oracle database.
 func (o *OracleDB) Connect(dataSourceName string, poolConfig *ConnPoolConfig) error {
-	var err error
-	o.conn, err = sql.Open("oracle", dataSourceName)
-	if err != nil {
-		return err
-	}
-	if err := o.conn.Ping(); err != nil {
-		return err
-	}
-	if poolConfig != nil {
-		o.conn.SetConnMaxLifetime(poolConfig.ConnMaxLifetime)
-		o.conn.SetMaxOpenConns(poolConfig.MaxOpenConns)
-		o.conn.SetMaxIdleConns(poolConfig.MaxIdleConns)
-	}
-	return nil
+	return o.ConnectContext(context.Background(), dataSourceName, poolConfig)
+}
+
+func (o *OracleDB) ConnectContext(ctx context.Context, dataSourceName string, poolConfig *ConnPoolConfig) error {
+	return o.connectContext(ctx, "oracle", dataSourceName, poolConfig)
 }
 
 // PostgreSQLDB implements DB interface for PostgreSQL database.
@@ -299,20 +364,11 @@ func (PostgreSQLDBFactory) Create() DB {
 
 // Connect establishes connection to PostgreSQL database.
 func (p *PostgreSQLDB) Connect(dataSourceName string, poolConfig *ConnPoolConfig) error {
-	var err error
-	p.conn, err = sql.Open("postgres", dataSourceName)
-	if err != nil {
-		return err
-	}
-	if err := p.conn.Ping(); err != nil {
-		return err
-	}
-	if poolConfig != nil {
-		p.conn.SetConnMaxLifetime(poolConfig.ConnMaxLifetime)
-		p.conn.SetMaxOpenConns(poolConfig.MaxOpenConns)
-		p.conn.SetMaxIdleConns(poolConfig.MaxIdleConns)
-	}
-	return nil
+	return p.ConnectContext(context.Background(), dataSourceName, poolConfig)
+}
+
+func (p *PostgreSQLDB) ConnectContext(ctx context.Context, dataSourceName string, poolConfig *ConnPoolConfig) error {
+	return p.connectContext(ctx, "postgres", dataSourceName, poolConfig)
 }
 
 // ClickHouseDB implements DB interface for ClickHouse database.
@@ -331,18 +387,9 @@ func (ClickHouseDBFactory) Create() DB {
 
 // Connect establishes connection to ClickHouse database.
 func (c *ClickHouseDB) Connect(dataSourceName string, poolConfig *ConnPoolConfig) error {
-	var err error
-	c.conn, err = sql.Open("clickhouse", dataSourceName)
-	if err != nil {
-		return err
-	}
-	if err := c.conn.Ping(); err != nil {
-		return err
-	}
-	if poolConfig != nil {
-		c.conn.SetConnMaxLifetime(poolConfig.ConnMaxLifetime)
-		c.conn.SetMaxOpenConns(poolConfig.MaxOpenConns)
-		c.conn.SetMaxIdleConns(poolConfig.MaxIdleConns)
-	}
-	return nil
+	return c.ConnectContext(context.Background(), dataSourceName, poolConfig)
+}
+
+func (c *ClickHouseDB) ConnectContext(ctx context.Context, dataSourceName string, poolConfig *ConnPoolConfig) error {
+	return c.connectContext(ctx, "clickhouse", dataSourceName, poolConfig)
 }

@@ -25,10 +25,13 @@ Configuration / 配置:
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"log"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/peterydd/report/internal/app"
 )
@@ -66,8 +69,11 @@ func main() {
 		os.Exit(0)
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	a := app.NewApp()
-	if err := a.Run(); err != nil {
+	if err := a.RunContext(ctx); err != nil {
 		log.Fatalf("report generation and sending failed: %v", err)
 	}
 	log.Println("report generation and sending completed successfully")

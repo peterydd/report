@@ -1,5 +1,5 @@
 # End-to-end test stack.
-# 端到端测试依赖栈：MySQL 8.0 数据源 + MailHog SMTP 捕获服务器。
+# 端到端测试依赖栈：MySQL 8.0 数据源 + Mailpit STARTTLS SMTP 捕获服务器。
 #
 # 用法 / Usage:
 #   make e2e-up
@@ -8,8 +8,8 @@
 #
 # 端口约定 / Port conventions (host side):
 #   13306  MySQL 8.0 (replaces default 3306 to avoid collisions)
-#   1025   MailHog SMTP  (replaces default 25/1025 per image)
-#   8025   MailHog HTTP API (used by tests to assert delivered mail)
+#   1025   Mailpit SMTP with STARTTLS
+#   8025   Mailpit HTTP API (used by tests to assert delivered mail)
 #
 # 凭据 / Credentials (test-only, never reuse in prod):
 #   MYSQL_USER     = report
@@ -41,18 +41,27 @@ services:
       timeout: 5s
       retries: 20
 
-  mailhog:
-    image: mailhog/mailhog:latest
-    container_name: report-e2e-mailhog
+  mailpit:
+    image: axllent/mailpit:latest
+    container_name: report-e2e-mailpit
     restart: unless-stopped
+    command:
+      - --smtp-tls-cert
+      - /tls/server.crt
+      - --smtp-tls-key
+      - /tls/server.key
+      - --smtp-auth-accept-any
     ports:
       - "1025:1025"
       - "8025:8025"
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "-", "http://localhost:8025/api/v2/messages"]
+      test: ["CMD", "/mailpit", "readyz"]
       interval: 3s
       timeout: 5s
       retries: 10
+    volumes:
+      - ../e2e/.tls/server.crt:/tls/server.crt:ro
+      - ../e2e/.tls/server.key:/tls/server.key:ro
 
 networks:
   default:

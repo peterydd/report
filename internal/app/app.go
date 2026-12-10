@@ -17,8 +17,13 @@ Features / 功能特性:
 package app
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -33,6 +38,65 @@ import (
 // maxConcurrentSheets 限制同时查询数据库的工作表数量，避免耗尽连接池。
 const maxConcurrentSheets = 8
 
+type databaseRetryPolicy struct {
+	maxAttempts  int
+	initialDelay time.Duration
+	maxDelay     time.Duration
+}
+
+func newDatabaseRetryPolicy(database *config.Database) databaseRetryPolicy {
+	policy := databaseRetryPolicy{
+		maxAttempts:  database.RetryMaxAttempts,
+		initialDelay: parseDuration(database.RetryInitialDelay, 250*time.Millisecond),
+		maxDelay:     parseDuration(database.RetryMaxDelay, 2*time.Second),
+	}
+	if policy.maxAttempts < 1 {
+		policy.maxAttempts = 1
+	}
+	if policy.maxDelay < policy.initialDelay {
+		policy.maxDelay = policy.initialDelay
+	}
+	return policy
+}
+
+func retryDatabaseCall[T any](ctx context.Context, policy databaseRetryPolicy, operation string, retryable func(error) bool, call func() (T, error)) (T, error) {
+	var zero T
+	delay := policy.initialDelay
+	for attempt := 1; attempt <= policy.maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
+		value, err := call()
+		if err == nil {
+			return value, nil
+		}
+		if attempt == policy.maxAttempts || !retryable(err) {
+			return zero, fmt.Errorf("database %s failed after %d attempt(s): %w", operation, attempt, err)
+		}
+		log.Printf("database %s failed transiently (attempt %d/%d): %v; retrying in %s", operation, attempt, policy.maxAttempts, err, delay)
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return zero, ctx.Err()
+		case <-timer.C:
+		}
+		if delay < policy.maxDelay {
+			if delay > policy.maxDelay/2 {
+				delay = policy.maxDelay
+			} else {
+				delay *= 2
+			}
+		}
+	}
+	return zero, fmt.Errorf("database %s failed without an error", operation)
+}
+
 // parseDuration parses a duration string, returning default value if empty or invalid.
 // 解析时间字符串，如果为空或无效则返回默认值。
 func parseDuration(s string, defaultVal time.Duration) time.Duration {
@@ -44,6 +108,60 @@ func parseDuration(s string, defaultVal time.Duration) time.Duration {
 		return defaultVal
 	}
 	return d
+}
+
+func resolveWorkbookName(workbook *config.WorkBook, now time.Time) (string, error) {
+	name := workbook.Prefix + now.Format(workbook.DateFormat) + workbook.Suffix
+	switch workbook.EffectiveExistingFilePolicy() {
+	case config.ExistingFilePolicyOverwrite:
+		return name, nil
+	case config.ExistingFilePolicyError:
+		exists, err := workbookExists(name)
+		if err != nil {
+			return "", err
+		}
+		if exists {
+			return "", fmt.Errorf("workbook %s already exists", name)
+		}
+		return name, nil
+	case config.ExistingFilePolicyTimestamp:
+		exists, err := workbookExists(name)
+		if err != nil {
+			return "", err
+		}
+		if !exists {
+			return name, nil
+		}
+		ext := filepath.Ext(name)
+		stem := strings.TrimSuffix(name, ext)
+		stamp := now.Format("20060102_150405.000000000")
+		for sequence := 0; ; sequence++ {
+			candidate := fmt.Sprintf("%s_%s%s", stem, stamp, ext)
+			if sequence > 0 {
+				candidate = fmt.Sprintf("%s_%s_%d%s", stem, stamp, sequence, ext)
+			}
+			exists, err = workbookExists(candidate)
+			if err != nil {
+				return "", err
+			}
+			if !exists {
+				return candidate, nil
+			}
+		}
+	default:
+		return "", fmt.Errorf("unsupported existing file policy %q", workbook.EffectiveExistingFilePolicy())
+	}
+}
+
+func workbookExists(name string) (bool, error) {
+	_, err := os.Stat(name)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return false, fmt.Errorf("inspect workbook %s: %w", name, err)
 }
 
 // App represents the main application structure.
@@ -80,16 +198,38 @@ func NewAppWithDeps(conf *config.Config, deps *ReportDeps) *App {
 // Run executes the report generation and email sending workflow.
 // 执行报表生成和邮件发送流程。
 func (a *App) Run() error {
-	deps, err := a.resolveDeps()
+	return a.RunContext(context.Background())
+}
+
+// RunContext executes the workflow with cancellation and deadline support.
+func (a *App) RunContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if a == nil || a.Config == nil {
+		return fmt.Errorf("application configuration is incomplete")
+	}
+	conf := a.Config.Clone()
+	if conf.Database == nil || conf.Smtp == nil {
+		return fmt.Errorf("application configuration is incomplete")
+	}
+	deps, err := a.resolveDeps(conf)
 	if err != nil {
 		return err
 	}
+	if deps == nil || deps.DB == nil || deps.MailFactory == nil || deps.NewWorkbook == nil {
+		return fmt.Errorf("application dependencies are incomplete")
+	}
+	retryPolicy := newDatabaseRetryPolicy(conf.Database)
 
 	// Configure connection pool
 	poolConfig := &db.ConnPoolConfig{
-		MaxOpenConns:    a.Database.MaxOpenConns,
-		MaxIdleConns:    a.Database.MaxIdleConns,
-		ConnMaxLifetime: parseDuration(a.Database.ConnMaxLifetime, 3*time.Minute),
+		MaxOpenConns:    conf.Database.MaxOpenConns,
+		MaxIdleConns:    conf.Database.MaxIdleConns,
+		ConnMaxLifetime: parseDuration(conf.Database.ConnMaxLifetime, 3*time.Minute),
 	}
 	// Apply default values if not configured
 	if poolConfig.MaxOpenConns == 0 {
@@ -100,25 +240,62 @@ func (a *App) Run() error {
 	}
 
 	// Establish database connection
-	if err := deps.DB.Connect(a.Database.Source, poolConfig); err != nil {
+	if _, err := retryDatabaseCall(ctx, retryPolicy, "connection", db.IsRetryableError, func() (struct{}, error) {
+		return struct{}{}, deps.DB.ConnectContext(ctx, conf.Database.Source, poolConfig)
+	}); err != nil {
 		return err
 	}
 	defer deps.DB.Close()
+	var runErrors []error
+	var cleanupMu sync.Mutex
+	var streamedSheets []*excel.Sheet
+	defer func() {
+		cleanupMu.Lock()
+		defer cleanupMu.Unlock()
+		for _, sheet := range streamedSheets {
+			sheet.Cleanup()
+		}
+	}()
 
 	// Process each report configuration
-	for _, rp := range a.Reports {
+	for reportIndex, rp := range conf.Reports {
+		if err := ctx.Err(); err != nil {
+			runErrors = append(runErrors, err)
+			break
+		}
+		if rp == nil {
+			runErrors = append(runErrors, fmt.Errorf("report[%d] is nil", reportIndex))
+			continue
+		}
+		reportName := rp.Name
+		if rp.WorkBook == nil {
+			runErrors = append(runErrors, fmt.Errorf("report %s has no workbook configuration", reportName))
+			continue
+		}
+		if rp.Message == nil {
+			runErrors = append(runErrors, fmt.Errorf("report %s has no message configuration", reportName))
+			continue
+		}
 		// Guard against the (test-only) case where a report has zero
 		// sheets: the semaphore below is unbuffered when its capacity
 		// is zero, which would deadlock the loop. NewAppWithDeps
 		// bypasses Config.Validate so we cannot rely on it here.
 		if len(rp.Sheets) == 0 {
-			log.Printf("report %s skipped: no sheets configured", rp.Name)
+			log.Printf("report %s skipped: no sheets configured", reportName)
+			runErrors = append(runErrors, fmt.Errorf("report %s has no sheets", reportName))
 			continue
 		}
 		sts := make([]*excel.Sheet, 0, len(rp.Sheets))
 
 		var wg sync.WaitGroup
-		sheetChan := make(chan *excel.Sheet, len(rp.Sheets))
+		type sheetResult struct {
+			sheet *excel.Sheet
+			err   error
+		}
+		// Each goroutine owns one result slot. Waiting on wg before reading
+		// provides the required happens-before edge while preserving the
+		// exact sheet order from the configuration.
+		sheetResults := make([]sheetResult, len(rp.Sheets))
 		concurrency := len(rp.Sheets)
 		if concurrency > maxConcurrentSheets {
 			concurrency = maxConcurrentSheets
@@ -126,18 +303,34 @@ func (a *App) Run() error {
 		sem := make(chan struct{}, concurrency)
 
 		// Process sheets concurrently (capped by maxConcurrentSheets)
-		for _, st := range rp.Sheets {
+		for sheetIndex, st := range rp.Sheets {
+			if err := ctx.Err(); err != nil {
+				sheetResults[sheetIndex].err = err
+				continue
+			}
+			if st == nil {
+				sheetResults[sheetIndex].err = fmt.Errorf("report %s sheet[%d] is nil", reportName, sheetIndex)
+				continue
+			}
 			wg.Add(1)
-			sem <- struct{}{}
-			go func(sheetConfig *config.Sheet) {
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				wg.Done()
+				sheetResults[sheetIndex].err = ctx.Err()
+				continue
+			}
+			go func(index int, sheetConfig *config.Sheet) {
 				defer wg.Done()
 				defer func() { <-sem }()
+				result := &sheetResults[index]
 				// Recover from panics so one bad sheet cannot deadlock
-				// the WaitGroup / sheetChan close and stall the report
+				// the WaitGroup and stall the report
 				// loop. The panic is logged and the sheet is dropped.
 				defer func() {
 					if r := recover(); r != nil {
 						log.Printf("sheet %s panicked: %v", sheetConfig.Name, r)
+						result.err = fmt.Errorf("report %s sheet %s panicked: %v", reportName, sheetConfig.Name, r)
 					}
 				}()
 				var sheet *excel.Sheet
@@ -145,88 +338,156 @@ func (a *App) Run() error {
 				if sheetConfig.EnableStream {
 					log.Printf("sheet %s using streaming mode, batch size: %d", sheetConfig.Name, sheetConfig.BatchSize)
 					streamSheet := excel.SetSheetStream(sheetConfig.Name, sheetConfig.Sql, sheetConfig.Column, sheetConfig.IsSum, sheetConfig.SumBeginColumn, sheetConfig.BatchSize)
+					cleanupMu.Lock()
+					streamedSheets = append(streamedSheets, streamSheet)
+					cleanupMu.Unlock()
 
 					rowCount := 0
-					err := deps.DB.QueryStream(sheetConfig.Sql, func(row []interface{}) error {
-						streamSheet.AddRow(row)
-						rowCount++
-						return nil
-					}, sheetConfig.BatchSize)
+					_, err := retryDatabaseCall(ctx, retryPolicy, "stream query for sheet "+sheetConfig.Name, func(err error) bool {
+						return rowCount == 0 && db.IsRetryableError(err)
+					}, func() (struct{}, error) {
+						rowCount = 0
+						err := deps.DB.QueryStreamContext(ctx, sheetConfig.Sql, func(row []interface{}) error {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+							if err := streamSheet.AppendRow(row); err != nil {
+								return err
+							}
+							rowCount++
+							return nil
+						}, sheetConfig.BatchSize)
+						return struct{}{}, err
+					})
 
 					if err != nil {
 						log.Printf("sheet %s streaming query failed: %v", sheetConfig.Name, err)
+						result.err = fmt.Errorf("report %s sheet %s streaming query: %w", reportName, sheetConfig.Name, err)
 						return
 					}
 					log.Printf("sheet %s streaming query completed, %d rows processed", sheetConfig.Name, rowCount)
 					sheet = streamSheet
 				} else {
-					data, err := deps.DB.Query(sheetConfig.Sql)
+					data, err := retryDatabaseCall(ctx, retryPolicy, "query for sheet "+sheetConfig.Name, db.IsRetryableError, func() ([][]interface{}, error) {
+						return deps.DB.QueryContext(ctx, sheetConfig.Sql)
+					})
 					if err != nil {
 						log.Printf("sheet %s query failed: %v", sheetConfig.Name, err)
+						result.err = fmt.Errorf("report %s sheet %s query: %w", reportName, sheetConfig.Name, err)
 						return
 					}
 					log.Printf("sheet %s query completed, %d rows fetched", sheetConfig.Name, len(data))
 					sheet = excel.SetSheet(sheetConfig.Name, sheetConfig.Sql, sheetConfig.Column, sheetConfig.IsSum, sheetConfig.SumBeginColumn, data)
 				}
 
-				sheetChan <- sheet
-			}(st)
+				result.sheet = sheet
+			}(sheetIndex, st)
 		}
 
 		// Wait for all sheet processing to complete
-		go func() {
-			wg.Wait()
-			close(sheetChan)
-		}()
+		wg.Wait()
 
-		// Collect processed sheets
-		for s := range sheetChan {
-			if s != nil {
-				sts = append(sts, s)
+		// Collect processed sheets in configuration order, regardless of the
+		// order in which concurrent queries completed.
+		var sheetErrors []error
+		for _, result := range sheetResults {
+			if result.err != nil {
+				sheetErrors = append(sheetErrors, result.err)
 			}
+			if result.sheet != nil {
+				sts = append(sts, result.sheet)
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			// Query implementations commonly wrap ctx.Err(). Keep unrelated
+			// sheet failures, but report the terminal cancellation only once.
+			for _, sheetErr := range sheetErrors {
+				if !errors.Is(sheetErr, context.Canceled) && !errors.Is(sheetErr, context.DeadlineExceeded) {
+					runErrors = append(runErrors, sheetErr)
+				}
+			}
+			runErrors = append(runErrors, err)
+			break
 		}
 
 		// Skip the report entirely if no sheet produced any data; sending
 		// an empty workbook is rarely useful and often indicates a
 		// configuration error that should surface in logs.
 		if len(sts) == 0 {
-			log.Printf("report %s skipped: all %d sheet(s) failed to produce data", rp.Name, len(rp.Sheets))
+			log.Printf("report %s skipped: all %d sheet(s) failed to produce data", reportName, len(rp.Sheets))
+			if len(sheetErrors) == 0 {
+				runErrors = append(runErrors, fmt.Errorf("report %s produced no sheets", reportName))
+			} else {
+				runErrors = append(runErrors, errors.Join(sheetErrors...))
+			}
 			continue
+		}
+		if len(sheetErrors) > 0 {
+			runErrors = append(runErrors, errors.Join(sheetErrors...))
+			if rp.EffectivePartialFailurePolicy() == config.PartialFailurePolicySkip {
+				log.Printf("report %s skipped: %d sheet(s) failed", reportName, len(sheetErrors))
+				continue
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			runErrors = append(runErrors, err)
+			break
 		}
 
 		// Generate Excel workbook
-		bookName := rp.WorkBook.Prefix + time.Now().Format(rp.WorkBook.DateFormat) + rp.WorkBook.Suffix
+		bookName, err := resolveWorkbookName(rp.WorkBook, time.Now())
+		if err != nil {
+			runErrors = append(runErrors, fmt.Errorf("report %s workbook name: %w", reportName, err))
+			continue
+		}
 		sp := deps.NewWorkbook(bookName, sts)
+		if sp == nil {
+			runErrors = append(runErrors, fmt.Errorf("report %s workbook factory returned nil", reportName))
+			continue
+		}
 		if err := sp.Create(); err != nil {
 			log.Printf("report %s generation failed: %v", bookName, err)
+			runErrors = append(runErrors, fmt.Errorf("report %s workbook generation: %w", reportName, err))
 			continue
 		}
 		log.Printf("report %s generated successfully", bookName)
+		if err := ctx.Err(); err != nil {
+			runErrors = append(runErrors, err)
+			break
+		}
 
 		// Send email with attachment
-		attachment := mail.SetAttach(bookName, rp.Message.Attachment.ContentType, rp.Message.Attachment.WithFile)
+		attachment := mail.SetAttach(bookName, "", false)
+		if rp.Message.Attachment != nil {
+			attachment = mail.SetAttach(bookName, rp.Message.Attachment.ContentType, rp.Message.Attachment.WithFile)
+		}
 		message := mail.SetMessage(rp.Message.From, rp.Message.To, rp.Message.Cc, rp.Message.Bcc, rp.Message.Subject, rp.Message.Body, rp.Message.ContentType, attachment)
-		sm := deps.MailFactory(a.Smtp.Host, a.Smtp.Port, a.Smtp.Username, a.Smtp.Password, a.Smtp.InsecureSkipVerify, parseDuration(a.Smtp.Timeout, 30*time.Second))
-		if err := sm.Send(message); err != nil {
+		sm := deps.MailFactory(conf.Smtp.Host, conf.Smtp.Port, conf.Smtp.Username, conf.Smtp.Password, conf.Smtp.InsecureSkipVerify, parseDuration(conf.Smtp.Timeout, 30*time.Second))
+		if sm == nil {
+			runErrors = append(runErrors, fmt.Errorf("report %s mail factory returned nil", reportName))
+			continue
+		}
+		if err := sm.SendContext(ctx, message); err != nil {
 			log.Printf("email %s sending failed: %v", rp.Message.Subject, err)
+			runErrors = append(runErrors, fmt.Errorf("report %s email %q: %w", reportName, rp.Message.Subject, err))
 			continue
 		}
 		log.Printf("email %s sent successfully", rp.Message.Subject)
 	}
-	return nil
+	return errors.Join(runErrors...)
 }
 
 // resolveDeps returns the injected ReportDeps or builds the production
 // implementation derived from the loaded configuration.
 // resolveDeps 返回注入的 ReportDeps；若未注入则基于已加载配置构造
 // 生产实现。
-func (a *App) resolveDeps() (*ReportDeps, error) {
+func (a *App) resolveDeps(conf *config.Config) (*ReportDeps, error) {
 	if a.Deps != nil {
 		return a.Deps, nil
 	}
-	dbType := db.ParseDBType(a.Database.Driver)
+	dbType := db.ParseDBType(conf.Database.Driver)
 	if dbType == -1 {
-		return nil, fmt.Errorf("unsupported database driver: %s", a.Database.Driver)
+		return nil, fmt.Errorf("unsupported database driver: %s", conf.Database.Driver)
 	}
 	return &ReportDeps{
 		DB:          db.NewDB(dbType),

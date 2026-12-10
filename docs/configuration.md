@@ -1,6 +1,6 @@
 # 配置参考
 
-> 适用版本：v1.0.x  
+> 适用版本：v1.1.x
 > 配置文件：`config.yaml`（也可放在 `./configs/config.yaml` 等，详见 [配置搜索路径](#配置搜索路径)）
 
 ## 1. 配置搜索路径
@@ -16,6 +16,8 @@
 ```
 
 找到第一个即用，未找到则报错退出。
+
+设置 `CONFIG_PATH` 后，只从该目录读取 `config.yaml`；配置文件变化仍会触发热重载。正在运行的 `Run()` 使用启动时的配置快照，新配置供之后的 `Run()` 调用使用。
 
 ## 2. 顶层结构
 
@@ -34,6 +36,11 @@ reports:  [ ... ]     # 必填，至少 1 个
 | `maxOpenConns` | int | ❌ | 25 | 连接池最大打开数 |
 | `maxIdleConns` | int | ❌ | 5  | 连接池最大空闲数 |
 | `connMaxLifetime` | string (duration) | ❌ | `3m` | 连接最长存活时间 |
+| `retryMaxAttempts` | int | ❌ | `1` | 暂时性连接/查询错误的总尝试次数，含首次，范围 `0`–`10`；省略、设为 `0` 或 `1` 时不重试 |
+| `retryInitialDelay` | string (duration) | ❌ | `250ms` | 首次重试等待时间，后续指数退避 |
+| `retryMaxDelay` | string (duration) | ❌ | `2s` | 重试等待上限，须不小于初始等待时间 |
+
+只对可识别的网络、连接、死锁和锁等待超时错误重试。Context 取消会立即停止等待。流式查询在已经向工作表写入任意数据后不会重试，以免重复行。
 
 ### 3.1 各驱动 DSN 示例
 
@@ -112,10 +119,12 @@ smtp:
 
 ```yaml
 - name: string              # 必填
+  partialFailurePolicy: send # send | skip；默认 send
   workBook:                 # 必填
     prefix: string
     dateFormat: string      # Go 时间格式
     suffix: string          # 通常 .xlsx
+    existingFilePolicy: overwrite # overwrite | error | timestamp
   sheets:                   # 必填，至少 1 个
     - { ... }
   message:                  # 必填
@@ -129,9 +138,18 @@ smtp:
 | `prefix` | ❌ | 文件名前缀（可用业务名） |
 | `dateFormat` | ❌ | `time.Now().Format(...)` 的格式串，默认空 |
 | `suffix` | ❌ | 文件后缀，默认空 |
+| `existingFilePolicy` | ❌ | 同名文件策略：`overwrite`（默认，兼容旧行为）、`error` 或 `timestamp` |
 
 > 注意：**最终文件名 = `prefix + time.Now().Format(dateFormat) + suffix`**，三者拼装，不带路径。  
 > 多报表同时运行可能因 `time.Now()` 在同一秒而撞名 → 建议 `dateFormat: "20060102_150405"` 精确到秒。
+
+`existingFilePolicy` 行为：
+
+- `overwrite`：原子发布新工作簿并替换同名文件（默认，兼容旧版本）
+- `error`：目标已存在时返回错误，不覆盖旧文件
+- `timestamp`：目标已存在时在扩展名前追加高精度时间戳
+
+报表级 `partialFailurePolicy` 控制部分 Sheet 查询失败时的行为：`send` 会继续发送由健康 Sheet 组成的部分报表（默认，兼容旧版本）；`skip` 会跳过生成和发送，但仍返回聚合错误。
 
 ### 5.2 `sheets[]`
 
@@ -139,13 +157,13 @@ smtp:
 |------|------|------|------|------|
 | `name` | string | ✅ | - | Sheet 名（同时是工作表标签） |
 | `sql` | string | ✅ | - | 待执行的 SELECT 语句 |
-| `column` | string | ❌ | - | 逗号分隔的表头，如 `"日期,产品,金额"`；为空则用 DB 返回的列名 |
+| `column` | string | ✅ | - | 逗号分隔的表头，如 `"日期,产品,金额"` |
 | `isSum` | bool | ❌ | `false` | 是否在末行追加合计 |
-| `sumBeginColumn` | int | ❌ | 0 | 从哪一列开始求和（1-based） |
+| `sumBeginColumn` | int | `isSum=true` 时必填 | - | 从哪一列开始求和（1-based，最小为 2；A 列保留总计标签） |
 | `enableStream` | bool | ❌ | `false` | 是否流式查询（>10 万行建议 `true`） |
-| `batchSize` | int | ❌ | `10000` | 流式批次大小 |
+| `batchSize` | int | ❌ | `10000` | 流式暂存文件每写入多少行 flush 一次 |
 
-`isSum=true` 时，会在最后一行写入 "Total/总计"，并对 `sumBeginColumn` 起的所有列写 `=SUM(列:列)` 公式。
+`isSum=true` 时，会在最后一行 A 列写入 "Total/总计"，并对 `sumBeginColumn` 起的所有列写 `=SUM(列:列)` 公式。
 
 ### 5.3 `message`
 
@@ -183,10 +201,12 @@ smtp:
 
 reports:
   - name: "daily_sales"
+    partialFailurePolicy: "skip"
     workBook:
       prefix: "销售报表_"
       dateFormat: "20060102_150405"
       suffix: ".xlsx"
+      existingFilePolicy: "error"
     sheets:
       - name: "订单明细"
         sql: |

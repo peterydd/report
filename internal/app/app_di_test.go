@@ -1,7 +1,10 @@
 package app
 
 import (
+	"context"
 	"path/filepath"
+	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -10,6 +13,30 @@ import (
 	"github.com/peterydd/report/pkg/excel"
 	"github.com/peterydd/report/pkg/mail"
 )
+
+type completionOrderDB struct {
+	*db.MockDB
+	fastDone chan struct{}
+	close    sync.Once
+}
+
+func (d *completionOrderDB) Query(query string, _ ...interface{}) ([][]interface{}, error) {
+	return d.QueryContext(context.Background(), query)
+}
+
+func (d *completionOrderDB) QueryContext(ctx context.Context, query string, _ ...interface{}) ([][]interface{}, error) {
+	switch query {
+	case "SELECT slow":
+		select {
+		case <-d.fastDone:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	case "SELECT fast":
+		d.close.Do(func() { close(d.fastDone) })
+	}
+	return [][]interface{}{{query}}, nil
+}
 
 // fakeWorkbook records every Create() call so tests can assert that the
 // App loop emitted exactly one workbook per report configuration.
@@ -93,22 +120,22 @@ func sampleConfig() *config.Config {
 				},
 				Sheets: []*config.Sheet{
 					{
-						Name:         "Orders",
-						Sql:          "SELECT id, name FROM orders",
-						Column:       "ID,Name",
-						IsSum:        false,
+						Name:           "Orders",
+						Sql:            "SELECT id, name FROM orders",
+						Column:         "ID,Name",
+						IsSum:          false,
 						SumBeginColumn: 0,
-						BatchSize:    100,
-						EnableStream: true,
+						BatchSize:      100,
+						EnableStream:   true,
 					},
 					{
-						Name:         "Summary",
-						Sql:          "SELECT id, total FROM summary",
-						Column:       "ID,Total",
-						IsSum:        true,
+						Name:           "Summary",
+						Sql:            "SELECT id, total FROM summary",
+						Column:         "ID,Total",
+						IsSum:          true,
 						SumBeginColumn: 2,
-						BatchSize:    100,
-						EnableStream: false,
+						BatchSize:      100,
+						EnableStream:   false,
 					},
 				},
 				Message: &config.Message{
@@ -183,6 +210,36 @@ func TestAppRun_WithDeps_HappyPath(t *testing.T) {
 	}
 	if got := mockDB.GetQueryCount("SELECT id, total FROM summary"); got != 1 {
 		t.Errorf("expected 1 normal query for summary, got %d", got)
+	}
+}
+
+func TestAppRun_PreservesConfiguredSheetOrder(t *testing.T) {
+	resetTestState()
+	cfg := sampleConfig()
+	cfg.Reports[0].Sheets = []*config.Sheet{
+		{Name: "Slow", Sql: "SELECT slow", Column: "Value"},
+		{Name: "Fast", Sql: "SELECT fast", Column: "Value"},
+	}
+
+	database := &completionOrderDB{MockDB: db.NewMockDB(), fastDone: make(chan struct{})}
+	mockMail := mail.NewMockMail()
+	var gotOrder []string
+	deps := &ReportDeps{
+		DB:          database,
+		MailFactory: func(_, _, _, _ string, _ bool, _ time.Duration) mail.Mail { return mockMail },
+		NewWorkbook: func(_ string, sheets []*excel.Sheet) SpreadSheetCreator {
+			for _, sheet := range sheets {
+				gotOrder = append(gotOrder, reflect.ValueOf(sheet).Elem().FieldByName("name").String())
+			}
+			return &fakeWorkbook{}
+		},
+	}
+
+	if err := NewAppWithDeps(cfg, deps).Run(); err != nil {
+		t.Fatalf("Run() returned error: %v", err)
+	}
+	if want := []string{"Slow", "Fast"}; !reflect.DeepEqual(gotOrder, want) {
+		t.Fatalf("sheet order = %v; want %v", gotOrder, want)
 	}
 }
 
@@ -279,7 +336,7 @@ func TestResolveDeps_NilDriverFails(t *testing.T) {
 	cfg := sampleConfig()
 	cfg.Database.Driver = "unknown-driver"
 	a := NewAppWithDeps(cfg, nil)
-	_, err := a.resolveDeps()
+	_, err := a.resolveDeps(cfg)
 	if err == nil {
 		t.Fatal("expected resolveDeps to fail for unsupported driver")
 	}

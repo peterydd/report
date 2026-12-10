@@ -45,6 +45,8 @@ data/
 !pkg/mail/test.xlsx
 config.yaml
 configs/config.yaml
+!deploy/e2e/fixtures/config/config.yaml
+deploy/e2e/.tls/
 /configs/config-local.yaml
 
 # Environment files

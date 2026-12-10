@@ -26,6 +26,7 @@ go get github.com/peterydd/report/pkg/db
 
 ```go
 import (
+    "context"
     "log"
     "time"
     "github.com/peterydd/report/pkg/db"
@@ -33,7 +34,9 @@ import (
 
 database, err := db.NewDB(db.ParseDBType("mysql")), nil
 _ = err
-if err := database.Connect(
+ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+defer cancel()
+if err := database.ConnectContext(ctx,
     "user:pass@tcp(127.0.0.1:3306)/dbname",
     &db.ConnPoolConfig{
         MaxOpenConns:    25,
@@ -46,10 +49,10 @@ if err := database.Connect(
 defer database.Close()
 
 // 普通查询
-rows, err := database.Query("SELECT id, name FROM users WHERE active = ?", true)
+rows, err := database.QueryContext(ctx, "SELECT id, name FROM users WHERE active = ?", true)
 
 // 流式查询
-err = database.QueryStream("SELECT * FROM big_table", func(row []interface{}) error {
+err = database.QueryStreamContext(ctx, "SELECT * FROM big_table", func(row []interface{}) error {
     log.Printf("row: %v", row)
     return nil
 }, 10000)
@@ -73,12 +76,18 @@ err = database.QueryStream("SELECT * FROM big_table", func(row []interface{}) er
 ```go
 type DB interface {
     Connect(dataSourceName string, poolConfig *ConnPoolConfig) error
+    ConnectContext(ctx context.Context, dataSourceName string, poolConfig *ConnPoolConfig) error
     Query(query string, args ...interface{}) ([][]interface{}, error)
+    QueryContext(ctx context.Context, query string, args ...interface{}) ([][]interface{}, error)
     QueryStream(query string, handler RowHandler, batchSize int) error
+    QueryStreamContext(ctx context.Context, query string, handler RowHandler, batchSize int) error
     Execute(query string, args ...interface{}) error
+    ExecuteContext(ctx context.Context, query string, args ...interface{}) error
     Close() error
 }
 ```
+
+不带 `Context` 的方法保留用于兼容，内部使用 `context.Background()`；新代码建议优先使用 Context 版本以支持取消和超时。
 
 ### 公共类型
 

@@ -4,15 +4,18 @@ Package app - Pure mock unit tests for App.Run() failure paths.
 
 These tests do not touch the network or filesystem; they drive App
 through the dependency injection ports introduced in ports.go and
-assert that every failure mode is handled gracefully (i.e. the
-affected report is skipped, the loop continues, Run() returns nil).
+assert that every failure mode is handled gracefully (the affected
+report is skipped, the loop continues, and Run() reports the failure).
 本文件中的测试不访问网络或文件系统；通过 ports.go 引入的依赖注入
 端口驱动 App，并断言每种失败模式都被优雅处理（受影响的报表被跳过、
-循环继续、Run() 返回 nil）。
+循环继续，同时 Run() 将错误返回给调用方）。
 */
 package app
 
 import (
+	"context"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -39,6 +42,78 @@ func buildDeps(t *testing.T) (*ReportDeps, *db.MockDB, *mail.MockMail, *[]string
 	}, mockDB, mockMail, &captured
 }
 
+func waitForCondition(t *testing.T, condition func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for !condition() {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for condition")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestAppRunContext_CancelsBlockedQuery(t *testing.T) {
+	resetTestState()
+	cfg := sampleConfig()
+	cfg.Reports[0].Sheets = []*config.Sheet{{
+		Name: "Blocked", Sql: "SELECT blocked", Column: "Value",
+	}}
+	deps, mockDB, mockMail, captured := buildDeps(t)
+	mockDB.SetQueryWait("SELECT blocked", make(chan struct{}))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- NewAppWithDeps(cfg, deps).RunContext(ctx) }()
+	waitForCondition(t, func() bool { return mockDB.GetQueryCount("SELECT blocked") == 1 })
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("RunContext() error = %v; want context.Canceled", err)
+		}
+		if got := strings.Count(err.Error(), context.Canceled.Error()); got != 1 {
+			t.Fatalf("RunContext() cancellation count = %d; want 1 in %q", got, err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("RunContext() did not return after cancellation")
+	}
+	if got := len(*captured); got != 0 {
+		t.Fatalf("workbook count = %d; want 0", got)
+	}
+	if got := mockMail.GetSendCount(); got != 0 {
+		t.Fatalf("mail count = %d; want 0", got)
+	}
+}
+
+func TestAppRunContext_CancelsBlockedMail(t *testing.T) {
+	resetTestState()
+	cfg := sampleConfig()
+	cfg.Reports[0].Sheets = []*config.Sheet{{
+		Name: "Ready", Sql: "SELECT ready", Column: "Value",
+	}}
+	deps, mockDB, mockMail, captured := buildDeps(t)
+	mockDB.SetQueryResult("SELECT ready", [][]interface{}{{1}})
+	mockMail.SetSendWait(make(chan struct{}))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- NewAppWithDeps(cfg, deps).RunContext(ctx) }()
+	waitForCondition(t, func() bool { return mockMail.GetSendCount() == 1 })
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("RunContext() error = %v; want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("RunContext() did not return after mail cancellation")
+	}
+	if got := len(*captured); got != 1 {
+		t.Fatalf("workbook count = %d; want 1", got)
+	}
+}
+
 // TestAppRun_StreamQueryError verifies that a streaming query error is
 // logged, the affected sheet is dropped, but the workbook and email
 // for the surrounding report still complete using the remaining
@@ -62,8 +137,8 @@ func TestAppRun_StreamQueryError(t *testing.T) {
 	}
 
 	a := NewAppWithDeps(sampleConfig(), deps)
-	if err := a.Run(); err != nil {
-		t.Fatalf("Run() returned error: %v", err)
+	if err := a.Run(); err == nil {
+		t.Fatal("expected Run() to report the failed streaming query")
 	}
 
 	if got := mockMail.GetSendCount(); got != 1 {
@@ -99,8 +174,8 @@ func TestAppRun_NormalQueryError(t *testing.T) {
 	}
 
 	a := NewAppWithDeps(sampleConfig(), deps)
-	if err := a.Run(); err != nil {
-		t.Fatalf("Run() returned error: %v", err)
+	if err := a.Run(); err == nil {
+		t.Fatal("expected Run() to report the failed query")
 	}
 
 	if got := mockMail.GetSendCount(); got != 1 {
@@ -177,8 +252,8 @@ func TestAppRun_WorkbookCreateFails(t *testing.T) {
 	}
 
 	a := NewAppWithDeps(cfg, deps)
-	if err := a.Run(); err != nil {
-		t.Fatalf("Run() returned error: %v", err)
+	if err := a.Run(); err == nil {
+		t.Fatal("expected Run() to report the failed workbook generation")
 	}
 
 	if got := mockMail.GetSendCount(); got != 1 {
@@ -247,8 +322,8 @@ func TestAppRun_MailSendFails(t *testing.T) {
 	}
 
 	a := NewAppWithDeps(cfg, deps)
-	if err := a.Run(); err != nil {
-		t.Fatalf("Run() returned error: %v", err)
+	if err := a.Run(); err == nil {
+		t.Fatal("expected Run() to report the failed email")
 	}
 
 	if failingMail.GetSendCount() != 1 {
@@ -264,9 +339,9 @@ func TestAppRun_MailSendFails(t *testing.T) {
 
 // TestAppRun_AllSheetsDropped verifies that when every sheet in a
 // report fails to produce data, no workbook is created and no email
-// is sent for that report, but Run() still returns nil.
+// is sent for that report and Run() returns an error.
 // TestAppRun_AllSheetsDropped 验证报表中所有 sheet 全部失败时不会
-// 生成 workbook 也不会发送邮件，但 Run() 仍返回 nil。
+// 生成 workbook 也不会发送邮件，并将错误返回给调用方。
 func TestAppRun_AllSheetsDropped(t *testing.T) {
 	resetTestState()
 
@@ -275,8 +350,8 @@ func TestAppRun_AllSheetsDropped(t *testing.T) {
 	mockDB.SetQueryError("SELECT id, total FROM summary", "query boom")
 
 	a := NewAppWithDeps(sampleConfig(), deps)
-	if err := a.Run(); err != nil {
-		t.Fatalf("Run() returned error: %v", err)
+	if err := a.Run(); err == nil {
+		t.Fatal("expected Run() to report that all sheets failed")
 	}
 
 	if mockMail.GetSendCount() != 0 {
@@ -335,8 +410,8 @@ func TestAppRun_PanicInSheetGoroutine_Recovered(t *testing.T) {
 	mockDB.SetQueryResult("SELECT id, total FROM summary", [][]interface{}{{1, 10}})
 
 	a := NewAppWithDeps(sampleConfig(), deps)
-	if err := a.Run(); err != nil {
-		t.Fatalf("Run() returned error (expected nil because panic is recovered): %v", err)
+	if err := a.Run(); err == nil {
+		t.Fatal("expected Run() to report the recovered sheet panic")
 	}
 
 	if got := mockMail.GetSendCount(); got != 1 {
@@ -371,8 +446,8 @@ func TestAppRun_ReportWithZeroSheets_NoDeadlock(t *testing.T) {
 	}()
 	select {
 	case err := <-done:
-		if err != nil {
-			t.Fatalf("Run() returned error: %v", err)
+		if err == nil {
+			t.Fatal("expected Run() to report the zero-sheet report")
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Run() deadlocked on a zero-sheet report")
@@ -383,5 +458,84 @@ func TestAppRun_ReportWithZeroSheets_NoDeadlock(t *testing.T) {
 	}
 	if len(*captured) != 0 {
 		t.Errorf("expected 0 workbooks, got %d", len(*captured))
+	}
+}
+
+func TestAppRun_NilAttachmentSendsWithoutFile(t *testing.T) {
+	resetTestState()
+	cfg := sampleConfig()
+	cfg.Reports[0].Message.Attachment = nil
+
+	deps, mockDB, mockMail, captured := buildDeps(t)
+	mockDB.SetStreamResult("SELECT id, name FROM orders", [][]interface{}{{1, "a"}})
+	mockDB.SetQueryResult("SELECT id, total FROM summary", [][]interface{}{{1, 10}})
+
+	if err := NewAppWithDeps(cfg, deps).Run(); err != nil {
+		t.Fatalf("Run() returned error: %v", err)
+	}
+	if mockMail.GetSendCount() != 1 {
+		t.Fatalf("expected one email without attachment, got %d", mockMail.GetSendCount())
+	}
+	if len(*captured) != 1 {
+		t.Fatalf("expected one workbook, got %d", len(*captured))
+	}
+}
+
+func TestAppRun_MalformedReportsReturnErrorsWithoutPanicking(t *testing.T) {
+	tests := []struct {
+		name          string
+		mutate        func(*config.Config)
+		wantMail      int
+		wantWorkbooks int
+	}{
+		{
+			name: "nil report",
+			mutate: func(cfg *config.Config) {
+				cfg.Reports = append([]*config.Reports{nil}, cfg.Reports...)
+			},
+			wantMail:      1,
+			wantWorkbooks: 1,
+		},
+		{
+			name: "nil workbook",
+			mutate: func(cfg *config.Config) {
+				cfg.Reports[0].WorkBook = nil
+			},
+		},
+		{
+			name: "nil message",
+			mutate: func(cfg *config.Config) {
+				cfg.Reports[0].Message = nil
+			},
+		},
+		{
+			name: "nil sheet with healthy sibling",
+			mutate: func(cfg *config.Config) {
+				cfg.Reports[0].Sheets[0] = nil
+			},
+			wantMail:      1,
+			wantWorkbooks: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resetTestState()
+			cfg := sampleConfig()
+			tt.mutate(cfg)
+			deps, mockDB, mockMail, captured := buildDeps(t)
+			mockDB.SetStreamResult("SELECT id, name FROM orders", [][]interface{}{{1, "a"}})
+			mockDB.SetQueryResult("SELECT id, total FROM summary", [][]interface{}{{1, 10}})
+
+			if err := NewAppWithDeps(cfg, deps).Run(); err == nil {
+				t.Fatal("expected malformed report to be returned as an error")
+			}
+			if got := mockMail.GetSendCount(); got != tt.wantMail {
+				t.Errorf("sent email count = %d; want %d", got, tt.wantMail)
+			}
+			if got := len(*captured); got != tt.wantWorkbooks {
+				t.Errorf("workbook count = %d; want %d", got, tt.wantWorkbooks)
+			}
+		})
 	}
 }

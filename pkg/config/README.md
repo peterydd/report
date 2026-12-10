@@ -48,7 +48,7 @@ for _, r := range cfg.Reports {
 |------|------|
 | `NewConfig() (*Config, error)` | 加载并校验配置；启动 viper 热重载监听 |
 | `(*Config).Validate() error` | 手动校验（一般 NewConfig 已调用） |
-| `(*Config).Clone() *Config` | 获取只读副本（线程安全） |
+| `(*Config).Clone() *Config` | 获取深拷贝快照，避免与热重载共享嵌套字段 |
 | `(*Config).SetOnChange(func(*Config))` | 注册热重载回调 |
 | `(*Config).NotifyChange()` | 触发回调（包内部使用） |
 | `Database / Smtp / Reports` | 配置结构体（见下） |
@@ -69,6 +69,9 @@ type Database struct {
     MaxOpenConns    int
     MaxIdleConns    int
     ConnMaxLifetime string  // duration, e.g. "3m"
+    RetryMaxAttempts  int    // transient database errors; includes initial attempt
+    RetryInitialDelay string // duration, e.g. "250ms"
+    RetryMaxDelay     string // duration, e.g. "2s"
 }
 
 type Smtp struct {
@@ -99,6 +102,9 @@ database:
   maxOpenConns: 25
   maxIdleConns: 5
   connMaxLifetime: 3m
+  retryMaxAttempts: 3
+  retryInitialDelay: 250ms
+  retryMaxDelay: 2s
 
 smtp:
   host: smtp.example.com
@@ -110,7 +116,8 @@ smtp:
 
 reports:
   - name: daily_sales
-    workBook: { prefix: "sales_", dateFormat: "20060102", suffix: ".xlsx" }
+    partialFailurePolicy: send # send（默认）或 skip
+    workBook: { prefix: "sales_", dateFormat: "20060102", suffix: ".xlsx", existingFilePolicy: overwrite }
     sheets:
       - name: orders
         sql: "SELECT * FROM orders"
@@ -122,6 +129,8 @@ reports:
       to: ["manager@example.com"]
       subject: "Daily Sales"
 ```
+
+`workBook.existingFilePolicy` 支持 `overwrite`（默认）、`error`、`timestamp`；`partialFailurePolicy` 支持 `send`（默认）和 `skip`。空值保持旧版本行为。
 
 ## 热重载示例
 

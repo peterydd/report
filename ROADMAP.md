@@ -47,6 +47,9 @@
 - workbook 路径遍历防御（`validateWorkBookName`）
 - TLS 最低版本强制 1.2
 - goroutine panic 恢复 + 零 sheet 死锁防御
+- 查询、工作簿和邮件错误汇总返回，失败任务以非零状态退出
+- Excel 流式写入：磁盘暂存 + `excelize.StreamWriter`
+- BCC 地址只用于 SMTP 投递，不写入邮件头
 - `mapstructure/v2` 升级 v2.2.1 → v2.5.0 修复 2 CVE
 
 **部署**
@@ -69,9 +72,7 @@
 
 - 邮件模板（HTML + 变量插值）
 - 邮件发送 worker pool（并发发送）
-- Excel 流式写 `excelize.StreamWriter`（O(1) 内存）
 - 失败重试（指数退避 + 抖动）
-- BCC 隐私强化（从 `Bcc:` 头移除）
 - 主题/正文模板中的 `{{date}}` 等占位符
 - 配置变更通知（`SetOnChange` 主动回调）
 - 自定义冻结行列

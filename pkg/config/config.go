@@ -23,10 +23,12 @@ Configuration Search Paths / 配置搜索路径:
 5. Root directory (/)
 
 Environment Variable Overrides / 环境变量覆盖:
-- REPORT_DATABASE_DRIVER, REPORT_DATABASE_SOURCE, REPORT_DATABASE_MAXOPENCONNS,
-  REPORT_DATABASE_MAXIDLECONNS, REPORT_DATABASE_CONNMAXLIFETIME
-- REPORT_SMTP_HOST, REPORT_SMTP_PORT, REPORT_SMTP_USERNAME,
-  REPORT_SMTP_PASSWORD, REPORT_SMTP_INSECURESKIPVERIFY, REPORT_SMTP_TIMEOUT
+  - REPORT_DATABASE_DRIVER, REPORT_DATABASE_SOURCE, REPORT_DATABASE_MAXOPENCONNS,
+    REPORT_DATABASE_MAXIDLECONNS, REPORT_DATABASE_CONNMAXLIFETIME,
+    REPORT_DATABASE_RETRYMAXATTEMPTS, REPORT_DATABASE_RETRYINITIALDELAY,
+    REPORT_DATABASE_RETRYMAXDELAY
+  - REPORT_SMTP_HOST, REPORT_SMTP_PORT, REPORT_SMTP_USERNAME,
+    REPORT_SMTP_PASSWORD, REPORT_SMTP_INSECURESKIPVERIFY, REPORT_SMTP_TIMEOUT
 
 Use the env-var form for secrets (SMTP password) so they never land
 in the on-disk config file. Non-secret values can stay in YAML.
@@ -37,8 +39,11 @@ package config
 
 import (
 	"fmt"
+	"log"
+	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/fsnotify/fsnotify"
 	"github.com/spf13/viper"
@@ -71,11 +76,14 @@ func validateWorkBookName(v, field string) error {
 
 // Database holds database connection configuration.
 type Database struct {
-	Driver          string `mapstructure:"driver"`          // Database driver: mysql, postgresql, oracle, clickhouse
-	Source          string `mapstructure:"source"`          // Data source name / connection string
-	MaxOpenConns    int    `mapstructure:"maxOpenConns"`    // Maximum open connections
-	MaxIdleConns    int    `mapstructure:"maxIdleConns"`    // Maximum idle connections
-	ConnMaxLifetime string `mapstructure:"connMaxLifetime"` // Connection max lifetime (e.g., "3m")
+	Driver            string `mapstructure:"driver"`            // Database driver: mysql, postgresql, oracle, clickhouse
+	Source            string `mapstructure:"source"`            // Data source name / connection string
+	MaxOpenConns      int    `mapstructure:"maxOpenConns"`      // Maximum open connections
+	MaxIdleConns      int    `mapstructure:"maxIdleConns"`      // Maximum idle connections
+	ConnMaxLifetime   string `mapstructure:"connMaxLifetime"`   // Connection max lifetime (e.g., "3m")
+	RetryMaxAttempts  int    `mapstructure:"retryMaxAttempts"`  // Total attempts, including the first; 0/1 disables retries
+	RetryInitialDelay string `mapstructure:"retryInitialDelay"` // Initial transient-error backoff (e.g., "250ms")
+	RetryMaxDelay     string `mapstructure:"retryMaxDelay"`     // Maximum transient-error backoff (e.g., "2s")
 }
 
 // Smtp holds SMTP server configuration.
@@ -88,19 +96,56 @@ type Smtp struct {
 	Timeout            string `mapstructure:"timeout"`            // Connection timeout (e.g., "30s")
 }
 
+// ExistingFilePolicy controls what happens when a workbook path already exists.
+type ExistingFilePolicy string
+
+const (
+	ExistingFilePolicyOverwrite ExistingFilePolicy = "overwrite"
+	ExistingFilePolicyError     ExistingFilePolicy = "error"
+	ExistingFilePolicyTimestamp ExistingFilePolicy = "timestamp"
+)
+
+// PartialFailurePolicy controls whether a report with failed sheets is sent.
+type PartialFailurePolicy string
+
+const (
+	PartialFailurePolicySend PartialFailurePolicy = "send"
+	PartialFailurePolicySkip PartialFailurePolicy = "skip"
+)
+
 // Reports defines a report configuration with sheets and message settings.
 type Reports struct {
-	Name     string    `mapstructure:"name"`     // Report name
-	WorkBook *WorkBook `mapstructure:"workBook"` // Workbook settings
-	Sheets   []*Sheet  `mapstructure:"sheets"`   // Sheet configurations
-	Message  *Message  `mapstructure:"message"`  // Email message settings
+	Name                 string               `mapstructure:"name"`                 // Report name
+	WorkBook             *WorkBook            `mapstructure:"workBook"`             // Workbook settings
+	Sheets               []*Sheet             `mapstructure:"sheets"`               // Sheet configurations
+	Message              *Message             `mapstructure:"message"`              // Email message settings
+	PartialFailurePolicy PartialFailurePolicy `mapstructure:"partialFailurePolicy"` // send or skip a partial report
 }
 
 // WorkBook defines Excel workbook naming conventions.
 type WorkBook struct {
-	Prefix     string `mapstructure:"prefix"`     // Filename prefix
-	DateFormat string `mapstructure:"dateFormat"` // Date format (Go reference format)
-	Suffix     string `mapstructure:"suffix"`     // Filename suffix (e.g., ".xlsx")
+	Prefix             string             `mapstructure:"prefix"`             // Filename prefix
+	DateFormat         string             `mapstructure:"dateFormat"`         // Date format (Go reference format)
+	Suffix             string             `mapstructure:"suffix"`             // Filename suffix (e.g., ".xlsx")
+	ExistingFilePolicy ExistingFilePolicy `mapstructure:"existingFilePolicy"` // overwrite, error, or timestamp
+}
+
+// EffectiveExistingFilePolicy returns the normalized policy. An empty value
+// keeps the historical overwrite behavior for backward compatibility.
+func (w *WorkBook) EffectiveExistingFilePolicy() ExistingFilePolicy {
+	if w == nil || strings.TrimSpace(string(w.ExistingFilePolicy)) == "" {
+		return ExistingFilePolicyOverwrite
+	}
+	return ExistingFilePolicy(strings.ToLower(strings.TrimSpace(string(w.ExistingFilePolicy))))
+}
+
+// EffectivePartialFailurePolicy returns the normalized policy. An empty value
+// keeps the historical behavior of sending a workbook containing healthy sheets.
+func (r *Reports) EffectivePartialFailurePolicy() PartialFailurePolicy {
+	if r == nil || strings.TrimSpace(string(r.PartialFailurePolicy)) == "" {
+		return PartialFailurePolicySend
+	}
+	return PartialFailurePolicy(strings.ToLower(strings.TrimSpace(string(r.PartialFailurePolicy))))
 }
 
 // Sheet defines a single worksheet configuration.
@@ -151,25 +196,84 @@ func (c *Config) SetOnChange(fn func(*Config)) {
 // NotifyChange triggers the registered callback if configuration has changed.
 func (c *Config) NotifyChange() {
 	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if c.onChange != nil {
-		c.onChange(c)
+	callback := c.onChange
+	c.mu.RUnlock()
+	if callback != nil {
+		callback(c.Clone())
 	}
 }
 
-// Clone creates a thread-safe read-only copy of the configuration.
+// Clone creates a thread-safe deep snapshot of the configuration.
 func (c *Config) Clone() *Config {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return &Config{
-		Database: c.Database,
-		Smtp:     c.Smtp,
-		Reports:  c.Reports,
+		Database: cloneDatabase(c.Database),
+		Smtp:     cloneSMTP(c.Smtp),
+		Reports:  cloneReports(c.Reports),
 	}
+}
+
+func cloneDatabase(src *Database) *Database {
+	if src == nil {
+		return nil
+	}
+	copy := *src
+	return &copy
+}
+
+func cloneSMTP(src *Smtp) *Smtp {
+	if src == nil {
+		return nil
+	}
+	copy := *src
+	return &copy
+}
+
+func cloneReports(src []*Reports) []*Reports {
+	if src == nil {
+		return nil
+	}
+	result := make([]*Reports, len(src))
+	for i, report := range src {
+		if report == nil {
+			continue
+		}
+		copy := *report
+		if report.WorkBook != nil {
+			workbook := *report.WorkBook
+			copy.WorkBook = &workbook
+		}
+		if report.Message != nil {
+			message := *report.Message
+			message.To = append([]string(nil), report.Message.To...)
+			message.Cc = append([]string(nil), report.Message.Cc...)
+			message.Bcc = append([]string(nil), report.Message.Bcc...)
+			if report.Message.Attachment != nil {
+				attachment := *report.Message.Attachment
+				message.Attachment = &attachment
+			}
+			copy.Message = &message
+		}
+		if report.Sheets != nil {
+			copy.Sheets = make([]*Sheet, len(report.Sheets))
+			for j, sheet := range report.Sheets {
+				if sheet != nil {
+					sheetCopy := *sheet
+					copy.Sheets[j] = &sheetCopy
+				}
+			}
+		}
+		result[i] = &copy
+	}
+	return result
 }
 
 // Validate checks if the configuration is valid.
 func (c *Config) Validate() error {
+	if c == nil {
+		return fmt.Errorf("configuration is required")
+	}
 	if c.Database == nil {
 		return fmt.Errorf("database configuration is required")
 	}
@@ -178,6 +282,30 @@ func (c *Config) Validate() error {
 	}
 	if c.Database.Source == "" {
 		return fmt.Errorf("database.source is required")
+	}
+	if c.Database.RetryMaxAttempts < 0 || c.Database.RetryMaxAttempts > 10 {
+		return fmt.Errorf("database.retryMaxAttempts must be between 0 and 10")
+	}
+	initialDelay := 250 * time.Millisecond
+	if value := strings.TrimSpace(c.Database.RetryInitialDelay); value != "" {
+		parsed, err := time.ParseDuration(value)
+		if err != nil || parsed <= 0 {
+			return fmt.Errorf("database.retryInitialDelay must be a positive duration")
+		}
+		initialDelay = parsed
+	}
+	maxDelay := 2 * time.Second
+	if value := strings.TrimSpace(c.Database.RetryMaxDelay); value != "" {
+		parsed, err := time.ParseDuration(value)
+		if err != nil || parsed <= 0 {
+			return fmt.Errorf("database.retryMaxDelay must be a positive duration")
+		}
+		maxDelay = parsed
+	} else if maxDelay < initialDelay {
+		maxDelay = initialDelay
+	}
+	if maxDelay < initialDelay {
+		return fmt.Errorf("database.retryMaxDelay cannot be less than retryInitialDelay")
 	}
 	if c.Smtp == nil {
 		return fmt.Errorf("smtp configuration is required")
@@ -198,21 +326,55 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("at least one report configuration is required")
 	}
 	for i, rp := range c.Reports {
+		if rp == nil {
+			return fmt.Errorf("reports[%d] is required", i)
+		}
 		if rp.Name == "" {
 			return fmt.Errorf("reports[%d].name is required", i)
+		}
+		if rp.WorkBook == nil {
+			return fmt.Errorf("reports[%d].workBook is required", i)
+		}
+		switch rp.WorkBook.EffectiveExistingFilePolicy() {
+		case ExistingFilePolicyOverwrite, ExistingFilePolicyError, ExistingFilePolicyTimestamp:
+		default:
+			return fmt.Errorf("reports[%d].workBook.existingFilePolicy must be overwrite, error, or timestamp", i)
+		}
+		switch rp.EffectivePartialFailurePolicy() {
+		case PartialFailurePolicySend, PartialFailurePolicySkip:
+		default:
+			return fmt.Errorf("reports[%d].partialFailurePolicy must be send or skip", i)
 		}
 		if len(rp.Sheets) == 0 {
 			return fmt.Errorf("reports[%d].sheets cannot be empty", i)
 		}
-		if rp.WorkBook != nil {
-			// Defence against path traversal: refuse prefix/suffix
-			// that try to break out of the working directory.
-			if err := validateWorkBookName(rp.WorkBook.Prefix, "prefix"); err != nil {
-				return fmt.Errorf("reports[%d].workBook.%w", i, err)
+		for j, sheet := range rp.Sheets {
+			if sheet == nil {
+				return fmt.Errorf("reports[%d].sheets[%d] is required", i, j)
 			}
-			if err := validateWorkBookName(rp.WorkBook.Suffix, "suffix"); err != nil {
-				return fmt.Errorf("reports[%d].workBook.%w", i, err)
+			if sheet.Name == "" {
+				return fmt.Errorf("reports[%d].sheets[%d].name is required", i, j)
 			}
+			if sheet.Sql == "" {
+				return fmt.Errorf("reports[%d].sheets[%d].sql is required", i, j)
+			}
+			if sheet.Column == "" {
+				return fmt.Errorf("reports[%d].sheets[%d].column is required", i, j)
+			}
+			if sheet.IsSum {
+				columnCount := len(strings.Split(sheet.Column, ","))
+				if sheet.SumBeginColumn < 2 || sheet.SumBeginColumn > columnCount {
+					return fmt.Errorf("reports[%d].sheets[%d].sumBeginColumn must be between 2 and %d", i, j, columnCount)
+				}
+			}
+		}
+		// Defence against path traversal: refuse prefix/suffix
+		// that try to break out of the working directory.
+		if err := validateWorkBookName(rp.WorkBook.Prefix, "prefix"); err != nil {
+			return fmt.Errorf("reports[%d].workBook.%w", i, err)
+		}
+		if err := validateWorkBookName(rp.WorkBook.Suffix, "suffix"); err != nil {
+			return fmt.Errorf("reports[%d].workBook.%w", i, err)
 		}
 		if rp.Message == nil {
 			return fmt.Errorf("reports[%d].message is required", i)
@@ -226,6 +388,9 @@ func (c *Config) Validate() error {
 		if rp.Message.Subject == "" {
 			return fmt.Errorf("reports[%d].message.subject is required", i)
 		}
+		if rp.Message.Attachment != nil && rp.Message.Attachment.WithFile && rp.Message.Attachment.ContentType == "" {
+			return fmt.Errorf("reports[%d].message.attachment.contentType is required when withFile is true", i)
+		}
 	}
 	return nil
 }
@@ -233,7 +398,8 @@ func (c *Config) Validate() error {
 // NewConfig creates a new configuration instance by reading the config.yaml file.
 // Supports automatic configuration hot-reloading when the file changes.
 func NewConfig() (conf *Config, err error) {
-	return NewConfigFromPath("")
+	path := os.Getenv("CONFIG_PATH")
+	return loadConfig(path, true)
 }
 
 // NewConfigFromPath is like NewConfig but loads config.yaml from the supplied
@@ -244,6 +410,10 @@ func NewConfig() (conf *Config, err error) {
 // path 为空时使用默认搜索列表；显式路径模式关闭热重载，避免 viper
 // 状态在测试间泄漏。生产热重载路径不受影响。
 func NewConfigFromPath(path string) (conf *Config, err error) {
+	return loadConfig(path, false)
+}
+
+func loadConfig(path string, watch bool) (conf *Config, err error) {
 	v := viper.New()
 	v.SetConfigName("config")
 	v.SetConfigType("yaml")
@@ -274,24 +444,40 @@ func NewConfigFromPath(path string) (conf *Config, err error) {
 		return nil, fmt.Errorf("configuration validation failed: %w", err)
 	}
 
-	if path == "" {
+	if watch {
 		v.WatchConfig()
 		v.OnConfigChange(func(e fsnotify.Event) {
 			newConf := &Config{}
-			if err := v.Unmarshal(newConf); err == nil {
-				if err := newConf.Validate(); err == nil {
-					conf.mu.Lock()
-					conf.Database = newConf.Database
-					conf.Smtp = newConf.Smtp
-					conf.Reports = newConf.Reports
-					conf.mu.Unlock()
-					conf.NotifyChange()
-				}
+			if err := v.Unmarshal(newConf); err != nil {
+				log.Printf("configuration reload parse failed for %s: %v", e.Name, err)
+				return
+			}
+			if err := applyConfigUpdate(conf, newConf); err != nil {
+				log.Printf("configuration reload ignored for %s: %v", e.Name, err)
 			}
 		})
 	}
 
 	return conf, nil
+}
+
+// applyConfigUpdate validates and atomically installs a reloaded snapshot.
+// Invalid updates leave the currently active configuration untouched.
+func applyConfigUpdate(current, next *Config) error {
+	if current == nil {
+		return fmt.Errorf("current configuration is required")
+	}
+	if err := next.Validate(); err != nil {
+		return fmt.Errorf("configuration validation failed: %w", err)
+	}
+	snapshot := next.Clone()
+	current.mu.Lock()
+	current.Database = snapshot.Database
+	current.Smtp = snapshot.Smtp
+	current.Reports = snapshot.Reports
+	current.mu.Unlock()
+	current.NotifyChange()
+	return nil
 }
 
 // bindEnvOverrides wires REPORT_* environment variables into viper so
@@ -315,6 +501,9 @@ func bindEnvOverrides(v *viper.Viper) {
 		"database.maxOpenConns",
 		"database.maxIdleConns",
 		"database.connMaxLifetime",
+		"database.retryMaxAttempts",
+		"database.retryInitialDelay",
+		"database.retryMaxDelay",
 		"smtp.host",
 		"smtp.port",
 		"smtp.username",
