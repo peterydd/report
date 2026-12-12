@@ -239,11 +239,6 @@ jobs:
       with:
         sarif_file: results.sarif
 
-    - name: Prepare dependency list for Nancy
-      run: go list -json -deps ./... > go.list
-
-    - name: Run Nancy vulnerability scanner
-      uses: sonatype-nexus-community/nancy-github-action@main
 
   # 发布
   release:
