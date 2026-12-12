@@ -22,6 +22,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -193,7 +194,11 @@ func (sm *SendMail) SendContext(ctx context.Context, m *Message) error {
 		if err != nil {
 			return fmt.Errorf("failed to open attachment: %w", err)
 		}
-		defer attachment.Close()
+		defer func() {
+			if closeErr := attachment.Close(); closeErr != nil {
+				log.Printf("failed to close email attachment %s: %v", m.attachment.name, closeErr)
+			}
+		}()
 	}
 
 	// Build recipient list / 构建收件人列表
@@ -219,10 +224,17 @@ func (sm *SendMail) SendContext(ctx context.Context, m *Message) error {
 	defer stopCancellation()
 	c, err := sm.newSMTPClient(conn, sm.host)
 	if err != nil {
-		conn.Close()
-		return smtpContextError(transactionCtx, "failed to create SMTP client", err)
+		clientErr := smtpContextError(transactionCtx, "failed to create SMTP client", err)
+		if closeErr := conn.Close(); closeErr != nil {
+			return errors.Join(clientErr, fmt.Errorf("close SMTP connection: %w", closeErr))
+		}
+		return clientErr
 	}
-	defer c.Close()
+	defer func() {
+		if closeErr := c.Close(); closeErr != nil {
+			log.Printf("failed to close SMTP client: %v", closeErr)
+		}
+	}()
 
 	// Start TLS encryption / 启动TLS加密
 	tlsConfig := &tls.Config{

@@ -7,7 +7,7 @@
 #   VERSION=v1.0.1 ./scripts/build.sh      # 显式指定版本
 #   BUILD_DIR=dist ./scripts/build.sh      # 自定义输出目录
 #
-# 依赖：Go 1.26.4+，bash
+# 依赖：Go 1.27.5+，bash
 # 产物：build/ 或 $BUILD_DIR 下三个二进制
 # 注意：Windows 上请用 Git Bash / WSL / MSYS2 运行
 

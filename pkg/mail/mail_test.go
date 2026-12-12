@@ -282,7 +282,11 @@ func TestSendContextTreatsQuitFailureAsAcceptedMessage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	defer listener.Close()
+	defer func() {
+		if err := listener.Close(); err != nil {
+			t.Errorf("close test SMTP listener: %v", err)
+		}
+	}()
 	address := listener.Addr().(*net.TCPAddr)
 	serverConn := make(chan net.Conn, 1)
 	go func() {

@@ -58,7 +58,7 @@ func TestOpenConnectionClosesAfterPingFailure(t *testing.T) {
 	}
 }
 
-func execute(factory DBFactory, dataSourceName string) error {
+func execute(factory DBFactory, dataSourceName string) (resultErr error) {
 	db := factory.Create()
 	poolConfig := &ConnPoolConfig{
 		MaxOpenConns:    10,
@@ -68,7 +68,11 @@ func execute(factory DBFactory, dataSourceName string) error {
 	if err := db.Connect(dataSourceName, poolConfig); err != nil {
 		return err
 	}
-	defer db.Close()
+	defer func() {
+		if closeErr := db.Close(); closeErr != nil {
+			resultErr = errors.Join(resultErr, closeErr)
+		}
+	}()
 
 	if err := db.Execute("DROP TABLE IF EXISTS test"); err != nil {
 		return err
@@ -95,8 +99,6 @@ func TestDB(t *testing.T) {
 	if os.Getenv("REPORT_INTEGRATION") == "" {
 		t.Skip("skipping integration test: set REPORT_INTEGRATION=1 to run against a real database")
 	}
-	var factory DBFactory
-
 	//factory = MysqlDBFactory{}
 	//if err := execute(factory, "test:password@tcp(localhost:3306)/test"); err != nil {
 	//	t.Fatal("error with factory method pattern:", err)
@@ -112,7 +114,7 @@ func TestDB(t *testing.T) {
 	//	t.Fatal("error with factory method pattern", err)
 	//}
 
-	factory = ClickHouseDBFactory{}
+	factory := ClickHouseDBFactory{}
 	if err := execute(factory, "clickhouse://test:password@127.0.0.1:9000/test?dial_timeout=200ms&max_execution_time=60"); err != nil {
 		t.Fatal("error with factory method pattern:", err)
 	}

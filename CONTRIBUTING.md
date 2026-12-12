@@ -18,7 +18,7 @@
 
 ```
 - OS / Arch:        e.g. Ubuntu 22.04 amd64
-- Go version:       go version go1.26.4 linux/amd64
+- Go version:       go version go1.27.5 linux/amd64
 - report version:   v1.1.0 (commit xxx)
 - Database:         MySQL 8.0.32
 - SMTP:             smtp.gmail.com:587
@@ -54,7 +54,7 @@
 
 ### 3.1 开发环境
 
-1. Go 1.26.4+
+1. Go 1.27.5+
 2. Git 2.30+
 3. Make（Windows: Git Bash / WSL）
 4. Docker（可选）

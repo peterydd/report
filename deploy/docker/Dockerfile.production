@@ -12,7 +12,7 @@
 # =====================================================================
 
 # ---- Build stage / 构建阶段 ---------------------------------------
-FROM golang:1.26.4-alpine AS builder
+FROM golang:1.27.5-alpine AS builder
 
 # Caching-friendly layer order: deps first, then source.
 # 依赖层先于源码层，便于 Docker 缓存复用。

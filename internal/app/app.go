@@ -247,7 +247,7 @@ func (a *App) Run() error {
 }
 
 // RunContext executes the workflow with cancellation and deadline support.
-func (a *App) RunContext(ctx context.Context) error {
+func (a *App) RunContext(ctx context.Context) (retErr error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -258,7 +258,7 @@ func (a *App) RunContext(ctx context.Context) error {
 	if a == nil || a.Config == nil {
 		return fmt.Errorf("application configuration is incomplete")
 	}
-	conf := a.Config.Clone()
+	conf := a.Clone()
 	if conf.Database == nil || conf.Smtp == nil {
 		return fmt.Errorf("application configuration is incomplete")
 	}
@@ -291,7 +291,11 @@ func (a *App) RunContext(ctx context.Context) error {
 	}); err != nil {
 		return err
 	}
-	defer deps.DB.Close()
+	defer func() {
+		if closeErr := deps.DB.Close(); closeErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("close database: %w", closeErr))
+		}
+	}()
 	var runErrors []error
 	var cleanupMu sync.Mutex
 	var streamedSheets []*excel.Sheet

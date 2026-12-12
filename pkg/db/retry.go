@@ -23,7 +23,7 @@ func IsRetryableError(err error) bool {
 	}
 
 	var networkErr net.Error
-	if errors.As(err, &networkErr) && (networkErr.Timeout() || networkErr.Temporary()) {
+	if errors.As(err, &networkErr) && networkErr.Timeout() {
 		return true
 	}
 	for _, target := range []error{

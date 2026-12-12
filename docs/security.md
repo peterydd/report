@@ -155,7 +155,7 @@ govulncheck ./...
 ## 6. 供应链
 
 - 所有依赖走 `go.sum` 校验
-- CI 中固定 Go 版本（`go.mod` 中 `go 1.26.4`）
+- CI 中固定 Go 版本（`go.mod` 中 `go 1.27.5`）
 - 镜像 tag 必须用具体版本，禁用 `latest`（生产）
 
 ## 7. 数据保护

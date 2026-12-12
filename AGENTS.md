@@ -7,7 +7,7 @@
 
 **项目名**：`report` (模块路径 `github.com/peterydd/report`)  
 **类型**：Go 编写的高性能数据报表生成 + 邮件发送 CLI 工具  
-**Go 版本**：`1.26.4`（已升级；`go.mod` 第 3 行 `go 1.26.4`）  
+**Go 版本**：`1.27.5`（已升级；`go.mod` 第 3 行 `go 1.27.5`）
 **平台**：Windows（PowerShell 5.1），但代码要跨平台  
 **最近一次提交**：`99acc45 修复bug`（在 main 分支）  
 **当前状态**：大量本地未提交改动（见 §6）
@@ -86,7 +86,7 @@ D:\codes\report\
 - `test/README.md`
 
 ### .github/
-- `workflows/ci.yml`（GO_VERSION=1.26.4）
+- `workflows/ci.yml`（GO_VERSION=1.27.5）
 - `ISSUE_TEMPLATE/{bug_report,feature_request}.md` + `config.yml`
 - `PULL_REQUEST_TEMPLATE.md`
 
@@ -100,7 +100,7 @@ Makefile
 README.md
 cmd/report/main.go
 configs/config.yaml.example
-go.mod (1.26.4)
+go.mod (1.27.5)
 go.sum
 internal/report/report.go        (deleted)
 internal/report/report_test.go   (deleted)

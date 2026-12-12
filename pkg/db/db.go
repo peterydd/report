@@ -107,10 +107,6 @@ func openConnectionContext(ctx context.Context, driver, dataSourceName string, p
 	return conn, nil
 }
 
-func (d *DBBase) connect(driver, dataSourceName string, poolConfig *ConnPoolConfig) error {
-	return d.connectContext(context.Background(), driver, dataSourceName, poolConfig)
-}
-
 func (d *DBBase) connectContext(ctx context.Context, driver, dataSourceName string, poolConfig *ConnPoolConfig) error {
 	conn, err := openConnectionContext(ctx, driver, dataSourceName, poolConfig)
 	if err != nil {
@@ -193,7 +189,11 @@ func (d *DBBase) QueryContext(ctx context.Context, query string, args ...interfa
 	if err != nil {
 		return nil, fmt.Errorf("query execution failed: %w", err)
 	}
-	defer rows.Close()
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close query rows: %w", closeErr))
+		}
+	}()
 
 	columns, err := rows.Columns()
 	if err != nil {
@@ -231,19 +231,19 @@ func (d *DBBase) QueryStream(query string, handler RowHandler, batchSize int) er
 }
 
 // QueryStreamContext executes a query incrementally with cancellation support.
-func (d *DBBase) QueryStreamContext(ctx context.Context, query string, handler RowHandler, batchSize int) error {
+func (d *DBBase) QueryStreamContext(ctx context.Context, query string, handler RowHandler, batchSize int) (err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if batchSize <= 0 {
-		batchSize = 10000
-	}
-
 	rows, err := d.conn.QueryContext(ctx, query)
 	if err != nil {
 		return fmt.Errorf("streaming query execution failed: %w", err)
 	}
-	defer rows.Close()
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close streaming query rows: %w", closeErr))
+		}
+	}()
 
 	columns, err := rows.Columns()
 	if err != nil {

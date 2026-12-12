@@ -1,7 +1,7 @@
 # Report
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Go-1.26.4-00ADD8?style=for-the-badge&logo=go" alt="Go Version">
+  <img src="https://img.shields.io/badge/Go-1.27.5-00ADD8?style=for-the-badge&logo=go" alt="Go Version">
   <img src="https://img.shields.io/badge/Docker-Ready-2496ED?style=for-the-badge&logo=docker" alt="Docker Ready">
   <img src="https://img.shields.io/badge/Kubernetes-Supported-326CE5?style=for-the-badge&logo=kubernetes" alt="Kubernetes">
   <img src="https://img.shields.io/badge/License-MIT-green?style=for-the-badge" alt="License">
@@ -46,7 +46,7 @@
 
 ### 前置要求
 
-- Go 1.26.4 （见 `go.mod`）
+- Go 1.27.5 （见 `go.mod`）
 - 一个可达的数据库（MySQL / PostgreSQL / Oracle / ClickHouse 任一）
 - 一个可达的 SMTP 服务
 

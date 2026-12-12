@@ -52,7 +52,11 @@ func TestFullReportWorkflow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Database connection failed: %v", err)
 	}
-	defer suite.mockDB.Close()
+	defer func() {
+		if err := suite.mockDB.Close(); err != nil {
+			t.Errorf("Database close failed: %v", err)
+		}
+	}()
 
 	// Test normal query / 测试普通查询
 	results, err := suite.mockDB.Query("SELECT id, name, value FROM test_table")

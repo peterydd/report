@@ -525,5 +525,4 @@ type (
 	workBook = WorkBook
 	sheet    = Sheet
 	message  = Message
-	attach   = Attachment
 )

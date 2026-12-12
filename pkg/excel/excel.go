@@ -293,7 +293,11 @@ func (s *SpreadSheet) Create() error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tempPath)
+	defer func() {
+		if err := os.Remove(tempPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("failed to remove temporary workbook %s: %v", tempPath, err)
+		}
+	}()
 	if err := f.SaveAs(tempPath); err != nil {
 		return fmt.Errorf("failed to save Excel file: %w", err)
 	}
@@ -378,7 +382,7 @@ func replaceWorkbookFile(tempPath, target string) error {
 	}
 }
 
-func writeStreamSheet(f *excelize.File, sheet *Sheet, columns []string, rowCount int) error {
+func writeStreamSheet(f *excelize.File, sheet *Sheet, columns []string, rowCount int) (retErr error) {
 	writer, err := f.NewStreamWriter(sheet.name)
 	if err != nil {
 		return fmt.Errorf("create stream writer for sheet %s: %w", sheet.name, err)
@@ -393,7 +397,11 @@ func writeStreamSheet(f *excelize.File, sheet *Sheet, columns []string, rowCount
 	if err != nil {
 		return fmt.Errorf("open spool for sheet %s: %w", sheet.name, err)
 	}
-	defer spool.Close()
+	defer func() {
+		if closeErr := spool.Close(); closeErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("close spool for sheet %s: %w", sheet.name, closeErr))
+		}
+	}()
 	decoder := gob.NewDecoder(bufio.NewReader(spool))
 	for i := 0; i < rowCount; i++ {
 		var row []interface{}

@@ -151,7 +151,9 @@ func TestMockDBClose(t *testing.T) {
 	}
 
 	// 连接
-	db.Connect("test@tcp(localhost:3306)/test", poolConfig)
+	if err := db.Connect("test@tcp(localhost:3306)/test", poolConfig); err != nil {
+		t.Fatalf("连接失败: %v", err)
+	}
 
 	// 关闭
 	err := db.Close()
@@ -181,9 +183,15 @@ func TestMockDBMultipleQueries(t *testing.T) {
 	})
 
 	// 执行多次查询
-	db.Query("SELECT * FROM table1")
-	db.Query("SELECT * FROM table1")
-	db.Query("SELECT * FROM table2")
+	if _, err := db.Query("SELECT * FROM table1"); err != nil {
+		t.Fatalf("第一次查询失败: %v", err)
+	}
+	if _, err := db.Query("SELECT * FROM table1"); err != nil {
+		t.Fatalf("第二次查询失败: %v", err)
+	}
+	if _, err := db.Query("SELECT * FROM table2"); err != nil {
+		t.Fatalf("第三次查询失败: %v", err)
+	}
 
 	// 验证调用次数
 	if db.GetQueryCount("SELECT * FROM table1") != 2 {

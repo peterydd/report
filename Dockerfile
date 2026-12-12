@@ -1,5 +1,5 @@
 # Use official Go base image
-FROM golang:1.26 as builder
+FROM golang:1.27.5 as builder
 
 # Enable Go modules
 ENV GO111MODULE=on \
