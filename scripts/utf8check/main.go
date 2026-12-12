@@ -1,8 +1,9 @@
 // utf8check - 校验仓库内文本文件 UTF-8 编码完整性。
 //
 // 用法：
-//   go run ./scripts/utf8check                     # 检查默认文件
-//   go run ./scripts/utf8check path1 path2 ...     # 检查指定路径
+//
+//	go run ./scripts/utf8check                     # 检查默认文件
+//	go run ./scripts/utf8check path1 path2 ...     # 检查指定路径
 //
 // 默认检查范围：
 //   - 所有 .md / .yml / .yaml / .json / .toml / .sh / .go / .sql 文件
@@ -10,8 +11,9 @@
 //   - 排除二进制 (.png .jpg .pdf .xlsx ...)
 //
 // 退出码：
-//   0  全部文件 UTF-8 合法
-//   1  至少一个文件含非 UTF-8 字节
+//
+//	0  全部文件 UTF-8 合法
+//	1  至少一个文件含非 UTF-8 字节
 package main
 
 import (
@@ -26,23 +28,23 @@ import (
 
 // 校验的文本后缀（不含二进制）
 var textExts = map[string]bool{
-	".md":      true,
+	".md":       true,
 	".markdown": true,
-	".yml":     true,
-	".yaml":    true,
-	".json":    true,
-	".toml":    true,
-	".go":      true,
-	".sql":     true,
-	".sh":      true,
-	".bash":    true,
-	".zsh":     true,
-	".py":      true,
-	".txt":     true,
-	".example": true,
-	".sum":     true,
-	".mod":     true,
-	".env":     true,
+	".yml":      true,
+	".yaml":     true,
+	".json":     true,
+	".toml":     true,
+	".go":       true,
+	".sql":      true,
+	".sh":       true,
+	".bash":     true,
+	".zsh":      true,
+	".py":       true,
+	".txt":      true,
+	".example":  true,
+	".sum":      true,
+	".mod":      true,
+	".env":      true,
 }
 
 // 始终排除的目录
