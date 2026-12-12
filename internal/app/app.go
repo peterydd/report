@@ -24,6 +24,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -38,6 +39,26 @@ import (
 // at the same time to avoid exhausting the connection pool.
 // maxConcurrentSheets 限制同时查询数据库的工作表数量，避免耗尽连接池。
 const maxConcurrentSheets = 8
+
+var datePlaceholderPattern = regexp.MustCompile(`\{\{last_month:([^{}]+)\}\}`)
+
+var customDateTokens = strings.NewReplacer(
+	"YYYY", "2006", "YY", "06",
+	"MM", "01", "DD", "02",
+	"HH", "15", "mm", "04", "ss", "05",
+)
+
+func formatDate(value time.Time, format string) string {
+	return value.Format(customDateTokens.Replace(format))
+}
+
+func renderDatePlaceholders(value string, now time.Time) string {
+	return datePlaceholderPattern.ReplaceAllStringFunc(value, func(placeholder string) string {
+		parts := datePlaceholderPattern.FindStringSubmatch(placeholder)
+		lastMonth := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location()).AddDate(0, -1, 0)
+		return formatDate(lastMonth, parts[1])
+	})
+}
 
 type databaseRetryPolicy struct {
 	maxAttempts  int
@@ -127,7 +148,15 @@ func parseDuration(s string, defaultVal time.Duration) time.Duration {
 }
 
 func resolveWorkbookName(workbook *config.WorkBook, now time.Time) (string, error) {
-	name := workbook.Prefix + now.Format(workbook.DateFormat) + workbook.Suffix
+	date := datePlaceholderPattern.ReplaceAllStringFunc(workbook.DateFormat, func(placeholder string) string {
+		parts := datePlaceholderPattern.FindStringSubmatch(placeholder)
+		lastMonth := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location()).AddDate(0, -1, 0)
+		return formatDate(lastMonth, parts[1])
+	})
+	if date == workbook.DateFormat {
+		date = formatDate(now, workbook.DateFormat)
+	}
+	name := workbook.Prefix + date + workbook.Suffix
 	switch workbook.EffectiveExistingFilePolicy() {
 	case config.ExistingFilePolicyOverwrite:
 		return name, nil
@@ -225,6 +254,7 @@ func (a *App) RunContext(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	runTime := time.Now()
 	if a == nil || a.Config == nil {
 		return fmt.Errorf("application configuration is incomplete")
 	}
@@ -451,7 +481,7 @@ func (a *App) RunContext(ctx context.Context) error {
 		}
 
 		// Generate Excel workbook
-		bookName, err := resolveWorkbookName(rp.WorkBook, time.Now())
+		bookName, err := resolveWorkbookName(rp.WorkBook, runTime)
 		if err != nil {
 			runErrors = append(runErrors, fmt.Errorf("report %s workbook name: %w", reportName, err))
 			continue
@@ -477,7 +507,7 @@ func (a *App) RunContext(ctx context.Context) error {
 		if rp.Message.Attachment != nil {
 			attachment = mail.SetAttach(bookName, rp.Message.Attachment.ContentType, rp.Message.Attachment.WithFile)
 		}
-		message := mail.SetMessage(rp.Message.From, rp.Message.To, rp.Message.Cc, rp.Message.Bcc, rp.Message.Subject, rp.Message.Body, rp.Message.ContentType, attachment)
+		message := mail.SetMessage(rp.Message.From, rp.Message.To, rp.Message.Cc, rp.Message.Bcc, renderDatePlaceholders(rp.Message.Subject, runTime), renderDatePlaceholders(rp.Message.Body, runTime), rp.Message.ContentType, attachment)
 		sm := deps.MailFactory(conf.Smtp.Host, conf.Smtp.Port, conf.Smtp.Username, conf.Smtp.Password, conf.Smtp.InsecureSkipVerify, parseDuration(conf.Smtp.Timeout, 30*time.Second))
 		if sm == nil {
 			runErrors = append(runErrors, fmt.Errorf("report %s mail factory returned nil", reportName))

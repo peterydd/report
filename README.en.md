@@ -133,7 +133,7 @@ reports:
   - name: "daily_sales"
     workBook:
       prefix: "sales_"
-      dateFormat: "20060102"
+      dateFormat: "{{last_month:YYYY-MM}}"
       suffix: ".xlsx"
     sheets:
       - name: "sales"
@@ -147,8 +147,8 @@ reports:
       from: "sender@example.com"
       to: ["manager@example.com"]
       cc: ["team@example.com"]
-      subject: "Daily Sales Report"
-      body: "Please find the report attached"
+      subject: "Sales Report for {{last_month:YYYY-MM}}"
+      body: "Please find the report for {{last_month:YYYY-MM}} attached"
       contentType: "text/plain;charset=utf-8"
       attachment:
         contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"

@@ -133,7 +133,7 @@ reports:
   - name: "daily_sales"
     workBook:
       prefix: "sales_"
-      dateFormat: "20060102"
+      dateFormat: "{{last_month:YYYY-MM}}"
       suffix: ".xlsx"
     sheets:
       - name: "sales"
@@ -147,8 +147,8 @@ reports:
       from: "sender@example.com"
       to: ["manager@example.com"]
       cc: ["team@example.com"]
-      subject: "每日销售报表"
-      body: "请查收附件"
+      subject: "{{last_month:YYYY-MM}} 销售报表"
+      body: "请查收 {{last_month:YYYY-MM}} 的报表附件"
       contentType: "text/plain;charset=utf-8"
       attachment:
         contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"

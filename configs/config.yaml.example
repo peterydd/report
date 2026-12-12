@@ -22,7 +22,7 @@ reports:
     partialFailurePolicy: "send" # send=发送健康 Sheet；skip=任一 Sheet 失败则不发送
     workBook:
       prefix: "报表名称_"
-      dateFormat: "20060102150405"
+      dateFormat: "{{last_month:YYYY-MM}}" # 支持 Go 格式（如 20060102）或自定义占位符
       suffix: ".xlsx"
       existingFilePolicy: "overwrite" # overwrite/error/timestamp；默认 overwrite
     sheets:
@@ -47,7 +47,7 @@ reports:
       bcc: ["test@189.cn"]
       subject: "test主题"
       body: |
-        test正文
+        test正文，统计月份：{{last_month:YYYY-MM}}
             测试邮件，请查收附件
       contentType: "text/plain;charset=utf-8"
       attachment:

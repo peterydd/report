@@ -125,7 +125,7 @@ type Reports struct {
 // WorkBook defines Excel workbook naming conventions.
 type WorkBook struct {
 	Prefix             string             `mapstructure:"prefix"`             // Filename prefix
-	DateFormat         string             `mapstructure:"dateFormat"`         // Date format (Go reference format)
+	DateFormat         string             `mapstructure:"dateFormat"`         // Go layout or date placeholder, e.g. {{last_month:YYYY-MM}}
 	Suffix             string             `mapstructure:"suffix"`             // Filename suffix (e.g., ".xlsx")
 	ExistingFilePolicy ExistingFilePolicy `mapstructure:"existingFilePolicy"` // overwrite, error, or timestamp
 }

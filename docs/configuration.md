@@ -122,7 +122,7 @@ smtp:
   partialFailurePolicy: send # send | skip；默认 send
   workBook:                 # 必填
     prefix: string
-    dateFormat: string      # Go 时间格式
+    dateFormat: string      # Go 时间格式或日期占位符
     suffix: string          # 通常 .xlsx
     existingFilePolicy: overwrite # overwrite | error | timestamp
   sheets:                   # 必填，至少 1 个
@@ -136,12 +136,12 @@ smtp:
 | 字段 | 必填 | 说明 |
 |------|------|------|
 | `prefix` | ❌ | 文件名前缀（可用业务名） |
-| `dateFormat` | ❌ | `time.Now().Format(...)` 的格式串，默认空 |
+| `dateFormat` | ❌ | 日期格式，默认空；兼容 Go 布局（如 `20060102`），也支持 `{{last_month:YYYY-MM}}` |
 | `suffix` | ❌ | 文件后缀，默认空 |
 | `existingFilePolicy` | ❌ | 同名文件策略：`overwrite`（默认，兼容旧行为）、`error` 或 `timestamp` |
 
-> 注意：**最终文件名 = `prefix + time.Now().Format(dateFormat) + suffix`**，三者拼装，不带路径。  
-> 多报表同时运行可能因 `time.Now()` 在同一秒而撞名 → 建议 `dateFormat: "20060102_150405"` 精确到秒。
+> 注意：**最终文件名 = `prefix + 格式化日期 + suffix`**，三者拼装，不带路径。每次运行使用同一个时间值渲染文件名和邮件正文。
+> 兼容 Go 时间布局（如 `20060102_150405`）；自定义格式支持 `YYYY`、`YY`、`MM`、`DD`、`HH`、`mm`、`ss`。使用 `{{last_month:格式}}` 表示上个月，例如 `{{last_month:YYYY-MM}}`。上个月按日历月计算，月末运行也不会越月。
 
 `existingFilePolicy` 行为：
 
@@ -204,7 +204,7 @@ reports:
     partialFailurePolicy: "skip"
     workBook:
       prefix: "销售报表_"
-      dateFormat: "20060102_150405"
+      dateFormat: "{{last_month:YYYY-MM}}"
       suffix: ".xlsx"
       existingFilePolicy: "error"
     sheets:
@@ -234,10 +234,10 @@ reports:
       to: ["manager@example.com"]
       cc: ["team-lead@example.com"]
       bcc: ["audit@example.com"]
-      subject: "每日销售报表 - {{date}}"
+      subject: "销售报表 - {{last_month:YYYY-MM}}"
       body: |
         您好，
-        附件是今日销售数据，请查收。
+        附件是 {{last_month:YYYY-MM}} 的销售数据，请查收。
       contentType: "text/plain;charset=utf-8"
       attachment:
         contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
