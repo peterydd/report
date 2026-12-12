@@ -11,8 +11,9 @@ WORKDIR /app
 # Copy source code to container
 COPY . .
 
-# Build application
-RUN cd ./cmd/report && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o app
+# Build for the platform requested by BuildKit (amd64 or arm64).
+ARG TARGETARCH
+RUN cd ./cmd/report && CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH:-amd64} go build -o app
 
 # Use scratch as base image for minimal size
 FROM scratch
