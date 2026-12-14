@@ -1,19 +1,20 @@
-# Use official Go base image
-FROM golang:1.27.5 as builder
-
-# Enable Go modules
-ENV GO111MODULE=on \
-    GOPROXY=https://goproxy.io,direct
+# Build on the native builder platform, then cross-compile for the target.
+FROM --platform=$BUILDPLATFORM golang:1.27.5 AS builder
 
 # Set working directory
 WORKDIR /app
+
+# Download dependencies before copying source so Docker can reuse this layer.
+COPY go.mod go.sum ./
+RUN GOPROXY=direct go mod download
 
 # Copy source code to container
 COPY . .
 
 # Build for the platform requested by BuildKit (amd64 or arm64).
-ARG TARGETARCH
-RUN cd ./cmd/report && CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH:-amd64} go build -o app
+ARG TARGETOS TARGETARCH
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
+    go build -trimpath -ldflags="-s -w" -o /app/cmd/report/app ./cmd/report
 
 # Use scratch as base image for minimal size
 FROM scratch

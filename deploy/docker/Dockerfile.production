@@ -12,7 +12,7 @@
 # =====================================================================
 
 # ---- Build stage / 构建阶段 ---------------------------------------
-FROM golang:1.27.5-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine AS builder
 
 # Caching-friendly layer order: deps first, then source.
 # 依赖层先于源码层，便于 Docker 缓存复用。
@@ -21,12 +21,13 @@ WORKDIR /src
 # Copy module manifests first to maximise layer cache hit rate.
 # 先复制模块清单，最大化层缓存命中。
 COPY go.mod go.sum ./
-RUN go mod download
+RUN GOPROXY=direct go mod download
 
 # Copy the rest of the source and build a fully static binary.
 # 复制其余源码并构建完全静态二进制。
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+ARG TARGETOS TARGETARCH
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
     go build -trimpath -ldflags="-s -w" \
     -o /out/report ./cmd/report
 

@@ -79,10 +79,14 @@ kubectl apply -k deploy/k8s
 ### 2.2 自定义镜像
 
 ```bash
-# 在项目根目录构建并推送到镜像仓库
-docker build -f deploy/docker/Dockerfile.production -t registry.example.com/report:1.1.0 .
-docker push registry.example.com/report:1.1.0
+# 在项目根目录同时构建 amd64 / arm64 并推送多架构 manifest
+docker buildx build --platform linux/amd64,linux/arm64 \
+  -f deploy/docker/Dockerfile.production \
+  -t registry.example.com/report:1.1.0 --push .
 ```
+
+Dockerfile 使用 BuildKit 目标平台参数交叉编译；如只需当前机器架构，可将
+`docker buildx build` 替换为 `docker build` 并去掉 `--push`。
 
 修改 `50-cronjob.yaml` 的 `image:` 字段指向新镜像；或用 kustomize patch：
 

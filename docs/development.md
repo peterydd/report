@@ -185,16 +185,28 @@ func TestParseDBType(t *testing.T) {
 ### 5.2 Mock 测试
 
 ```go
+type fakeWorkbook struct{}
+
+func (fakeWorkbook) Create() error { return nil }
+
 func TestRun_WithMock(t *testing.T) {
-    db := db.NewMockDB()
-    db.SetQueryResult("SELECT 1", [][]interface{}{ {"a"} })
+    mockDB := db.NewMockDB()
+    mockDB.SetQueryResult("SELECT 1", [][]interface{}{{"a"}})
 
-    mail := mail.NewMockMail()
+    mockMail := mail.NewMockMail()
+    deps := &app.ReportDeps{
+        DB: mockDB,
+        MailFactory: func(string, string, string, string, bool, time.Duration) mail.Mail {
+            return mockMail
+        },
+        NewWorkbook: func(string, []*excel.Sheet) app.SpreadSheetCreator {
+            return fakeWorkbook{}
+        },
+    }
 
-    // 注入到 app（见下文「依赖注入」）
-    err := app.NewAppWithDeps(cfg, db, mail).Run()
+    err := app.NewAppWithDeps(cfg, deps).Run()
     if err != nil { t.Fatal(err) }
-    if mail.GetSendCount() != 1 { t.Errorf("want 1 email sent") }
+    if mockMail.GetSendCount() != 1 { t.Errorf("want 1 email sent") }
 }
 ```
 
@@ -289,23 +301,24 @@ default:     return fmt.Errorf("unknown format: %s", cfg.Format)
 return ex.Create()
 ```
 
-### 6.3 依赖注入（让 app 可被无副作用测试）
+### 6.3 依赖注入（无副作用测试）
 
-将 `internal/app/app.go` 改造为：
+应用已通过 `ReportDeps` 暴露数据库、邮件和工作簿工厂。测试可用 Mock 替换生产依赖：
 
 ```go
-type App struct {
-    Config *config.Config
-    DB     db.DB         // 注入
-    Mail   mail.Mail     // 注入
+deps := &app.ReportDeps{
+    DB: mockDB,
+    MailFactory: func(string, string, string, string, bool, time.Duration) mail.Mail {
+        return mockMail
+    },
+    NewWorkbook: func(string, []*excel.Sheet) app.SpreadSheetCreator {
+        return fakeWorkbook{}
+    },
 }
-
-func NewAppWithDeps(cfg *config.Config, d db.DB, m mail.Mail) *App {
-    return &App{Config: cfg, DB: d, Mail: m}
-}
+application := app.NewAppWithDeps(cfg, deps)
 ```
 
-`Run()` 中使用 `a.DB` / `a.Mail`，测试时传入 `MockDB` / `MockMail` 即可端到端验证。
+`Run()` 使用注入的协作者；测试无需连接真实数据库或 SMTP。完整示例见 `internal/app/app_di_test.go`。
 
 ### 6.4 调试邮件发送
 

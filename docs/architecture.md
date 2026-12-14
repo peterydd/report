@@ -60,7 +60,7 @@ cmd/report ──▶ internal/app ──▶ pkg/{db,excel,mail,config}
 | `db.DB`        | `pkg/db/db.go:49`         | MySQL/Oracle/PostgreSQL/ClickHouse + Mock |
 | `mail.Mail`    | `pkg/mail/mail.go:37`     | SMTP 真实 + Mock |
 
-`internal/app` 期望通过 `db.NewDB(...)` 与 `mail.NewSendMail(...)` 拿到具体实现；理论上可注入 `MockDB`/`MockMail` 进行端到端测试（参见 [开发指南](development.md) 中「依赖注入」一节）。
+`internal/app` 通过 `ReportDeps` 注入数据库、邮件工厂和工作簿工厂。生产环境由 `resolveDeps` 创建真实实现；测试可用 `NewAppWithDeps()` 注入 Mock（参见[开发指南](development.md#依赖注入)）。
 
 ## 3. 关键流程
 
@@ -82,35 +82,43 @@ main() ──▶ app.NewApp()
 
 main() ──▶ app.Run()
                 │
-                ├─ db.ParseDBType(driver)
-                ├─ db.NewDB(...) + Connect(source, poolConfig)
+                ├─ Clone 配置快照并解析 ReportDeps
+                ├─ db.ConnectContext(ctx, source, poolConfig)
                 ├─ for each report { for each sheet (concurrent) { ... } }
-                └─ defer database.Close()
+                └─ 返回 errors.Join 汇总的运行及清理错误
 ```
 
 ### 3.2 Sheet 并发模型
 
 ```go
+results := make([]sheetResult, len(sheets))
 sem := make(chan struct{}, min(len(sheets), maxConcurrentSheets))
 
-for _, sheet := range sheets {
+for i, sheet := range sheets {
     wg.Add(1)
-    sem <- struct{}{}                       // 获取令牌（可能阻塞）
-    go func(s) {
+    select {
+    case sem <- struct{}{}:                 // 获取令牌
+    case <-ctx.Done():                      // 等待槽位时支持取消
+        wg.Done()
+        results[i].err = ctx.Err()
+        continue
+    }
+    go func(i int, s *config.Sheet) {
         defer wg.Done()
-        defer func() { <-sem }()           // 归还令牌
-        // QueryStream / Query → 填充 sheet → sheetChan <- sheet
-    }(sheet)
+        defer func() { <-sem }()            // 归还令牌
+        // QueryStreamContext / QueryContext → 写入 results[i]
+    }(i, sheet)
 }
 
-go func() { wg.Wait(); close(sheetChan) }() // 关闭信号
-for s := range sheetChan { sts = append(sts, s) } // 收集
+wg.Wait()
+// 按配置顺序检查 results，收集工作表并汇总错误。
 ```
 
 要点：
 - **信号量**（channel buffer）控制并发上限为 8，避免耗尽 `maxOpenConns`
-- **收集者单 goroutine** 通过 `close(sheetChan)` 与所有 worker 解耦，无需额外协调
-- Sheet 失败会记录并允许其他 Sheet 继续；错误最终汇总返回，便于调度器标记失败
+- **结果槽位按配置索引写入**，查询并发完成时仍保持工作表顺序
+- 等待并发槽位、数据库查询与流式写入都支持 context 取消
+- Sheet 失败会记录并允许其他 Sheet 继续；最终错误由 `RunContext` 汇总返回
 
 ### 3.3 流式查询 → 磁盘暂存 → Excel 流式写入
 
@@ -169,8 +177,9 @@ Config
 
 | 层 | 策略 |
 |----|------|
-| `cmd/report/main.go` | 错误时 `log.Fatalf`（CLI 进程必须失败可见） |
-| `internal/app.Run` | 单 sheet / 单报表错误 `log.Printf` 并跳过，**整个 Run 不返回错误**（避免一个报表失败导致其他报表也无法发送） |
+| `cmd/report/main.go` | `RunContext` 返回错误时用 `log.Fatalf`，让 CLI 以非零状态退出 |
+| `internal/app.RunContext` | 单 Sheet / 单报表失败会记录并继续处理后续报表，最后用 `errors.Join` 返回汇总错误 |
+| 清理 | 数据库关闭错误会合并进返回值；流式工作表暂存文件在退出时清理 |
 | `pkg/*` | 通过 `fmt.Errorf("...: %w", err)` 包装，调用方判断 `errors.Is/As` |
 | `pkg/db` | 错误时关闭 rows，避免连接泄漏 |
 | `pkg/mail` | 任意一步失败都会 `c.Close()`，SMTP 连接不留尾巴 |
@@ -205,28 +214,30 @@ Config
 2. 在 `internal/app` 中根据配置选择导出器
 3. 文档：[开发指南 → 添加新导出格式](development.md#添加新的导出格式)
 
-### 7.3 替换为更细粒度的依赖注入
+### 7.3 依赖注入
 
-将 `internal/app` 改造为：
+依赖注入已通过 `ReportDeps` 实现，应用可以直接替换数据库、邮件和工作簿工厂：
 
 ```go
-type App struct {
-    DBFactory   func() db.DB
-    MailFactory func() mail.Mail
-    Config      *config.Config
-}
+app := NewAppWithDeps(conf, &ReportDeps{
+    DB:          mockDB,
+    MailFactory: mockMailFactory,
+    NewWorkbook: mockWorkbookFactory,
+})
 ```
 
-从而在测试中注入 `MockDB` / `MockMail`，无须真实环境。详见 [开发指南](development.md#依赖注入)。
+这样测试无需连接真实数据库或 SMTP。详见[开发指南](development.md#依赖注入)。
 
 ## 8. 已知限制
 
 | 限制 | 影响 | 计划 |
 |------|------|------|
-| 邮件发送阻塞主流程 | 大量小报表串行 | v1.1 worker pool |
-| 无重试 | 网络抖动即失败 | v1.1 |
-| 仅 SMTP 25/465/587 | 其他传输方式不支持 | 长期 |
+| 邮件发送阻塞主流程 | 大量小报表串行 | v1.2 worker pool |
+| SMTP 发送失败不重试 | 网络抖动时当前报表发送失败 | v1.2 重试策略 |
+| 仅支持 SMTP 协议 | OAuth2 等认证方式不可用 | 长期评估 |
 | 无审计/监控指标 | 难以追责 | v1.2 |
+
+数据库连接与查询已支持可配置的瞬时错误重试；详见[配置参考](configuration.md)。
 
 ## 9. 决策记录（ADR）
 
